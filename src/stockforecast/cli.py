@@ -25,6 +25,15 @@ from stockforecast.ingest.edgar import (
     load_concepts,
     read_ticker_cache,
 )
+from stockforecast.ingest.fred import (
+    FRED_DATASET,
+    FredClient,
+    fetch_macro,
+    load_macro_series,
+    macro_list,
+    macro_range,
+    macro_timeline,
+)
 from stockforecast.ingest.prices import fetch_prices
 from stockforecast.settings import load_settings
 from stockforecast.store import Store
@@ -36,12 +45,14 @@ report_app = typer.Typer(help="Print stored-data reports.", no_args_is_help=True
 fetch_app = typer.Typer(help="Fetch data from configured sources.", no_args_is_help=True)
 prices_app = typer.Typer(help="Inspect stored daily prices.", no_args_is_help=True)
 edgar_app = typer.Typer(help="Inspect stored SEC EDGAR data.", no_args_is_help=True)
+macro_app = typer.Typer(help="Inspect stored FRED macroeconomic data.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(store_app, name="store")
 app.add_typer(report_app, name="report")
 app.add_typer(fetch_app, name="fetch")
 app.add_typer(prices_app, name="prices")
 app.add_typer(edgar_app, name="edgar")
+app.add_typer(macro_app, name="macro")
 
 
 @app.command()
@@ -211,6 +222,184 @@ def fetch_prices_command(
             symbol_delay_seconds=config.settings.price_symbol_delay_seconds,
         )
     _print_fetch_summaries(summaries)
+
+
+def _require_fred_key(config: object) -> str:
+    secret = config.secrets.get("FRED_API_KEY")
+    api_key = secret.get_secret_value().strip() if secret else ""
+    if not api_key:
+        raise typer.BadParameter(
+            "FRED_API_KEY is missing; set it in .env before running FRED commands"
+        )
+    return api_key
+
+
+def _selected_macro_series(configured: list[object], series_filter: str | None) -> list[object]:
+    if series_filter is None:
+        return configured
+    selected_ids = [value.strip().upper() for value in series_filter.split(",") if value.strip()]
+    if not selected_ids:
+        raise typer.BadParameter("--series must contain at least one series id")
+    by_id = {item.id: item for item in configured}
+    unknown = sorted(set(selected_ids) - set(by_id))
+    if unknown:
+        raise typer.BadParameter(
+            f"not found in configs/macro_series.yaml: {', '.join(unknown)}"
+        )
+    wanted = set(selected_ids)
+    return [item for item in configured if item.id in wanted]
+
+
+@fetch_app.command("macro")
+def fetch_macro_command(
+    series_filter: str | None = typer.Option(
+        None, "--series", help="Comma-separated configured FRED series ids."
+    ),
+    retry_missing: bool = typer.Option(False, "--retry-missing"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Fetch uncovered FRED observations and ALFRED real-time vintages."""
+    config = load_settings()
+    api_key = _require_fred_key(config)
+    configured = load_macro_series()
+    selected = _selected_macro_series(configured, series_filter)
+    today = date.today()
+    start, end = macro_range(
+        today,
+        config.settings.warmup_weeks,
+        config.settings.window_weeks,
+        config.settings.macro_history_days_before_grid,
+    )
+    data_dir = Path(config.settings.data_dir)
+    if dry_run:
+        db_path = data_dir / "store.duckdb"
+        store = Store(data_dir, read_only=True) if db_path.is_file() else None
+        try:
+            for series in selected:
+                ranges = (
+                    store.missing_ranges(
+                        "global",
+                        FRED_DATASET,
+                        series.id,
+                        start,
+                        end,
+                        retry_missing=retry_missing,
+                    )
+                    if store is not None
+                    else [(start, end)]
+                )
+                typer.echo(f"{series.id}: WOULD GET series metadata from FRED")
+                if not ranges:
+                    typer.echo(f"{series.id}: no observation ranges would be fetched")
+                    continue
+                for range_start, range_end in ranges:
+                    endpoint_dates = (
+                        f"observation_start={range_start}&observation_end={range_end}"
+                        if series.mode == "daily"
+                        else f"realtime_start={range_start}&realtime_end={range_end}"
+                    )
+                    typer.echo(
+                        f"{series.id}: WOULD GET observations ({endpoint_dates}, offset=0)"
+                    )
+        finally:
+            if store is not None:
+                store.close()
+        typer.echo("Dry run complete; no network requests or writes made.")
+        return
+
+    client = FredClient(
+        api_key,
+        max_requests_per_second=config.settings.fred_max_requests_per_second,
+    )
+    with Store(data_dir) as store:
+        summaries = fetch_macro(
+            store,
+            selected,
+            start,
+            end,
+            client,
+            retry_missing=retry_missing,
+        )
+    for summary in summaries:
+        identity = f"global/{summary.series_id}"
+        if summary.nothing_to_fetch:
+            typer.echo(
+                f"{identity}: no observation requests; metadata rows written="
+                f"{summary.meta_rows_written}"
+            )
+        else:
+            ranges = ", ".join(summary.ranges_fetched)
+            typer.echo(
+                f"{identity}: ranges fetched: {ranges}; rows written={summary.rows_written}; "
+                f"metadata rows written={summary.meta_rows_written}; "
+                f"dropped '.'={summary.dropped_missing_values}"
+            )
+        for reason in summary.missing:
+            typer.echo(f"  MISSING: {reason}")
+        for reason in summary.errors:
+            typer.echo(f"  ERROR: {reason}")
+
+
+@macro_app.command("list")
+def macro_list_command() -> None:
+    """List configured series, stored rows, event dates, and coverage status."""
+    config = load_settings()
+    _require_fred_key(config)
+    series_list = load_macro_series()
+    db_path = Path(config.settings.data_dir) / "store.duckdb"
+    if not db_path.is_file():
+        result = pd.DataFrame(
+            [
+                {
+                    "id": series.id,
+                    "name": series.name,
+                    "mode": series.mode,
+                    "rows_stored": 0,
+                    "first_event_time": None,
+                    "last_event_time": None,
+                    "coverage": "no coverage",
+                }
+                for series in series_list
+            ]
+        )
+    else:
+        with Store(config.settings.data_dir, read_only=True) as store:
+            result = macro_list(store, series_list)
+    typer.echo(result.to_string(index=False))
+
+
+@macro_app.command("show")
+def macro_show(
+    series_id: str,
+    as_of: date | None = typer.Option(
+        None,
+        "--as-of",
+        help="Keep only the latest vintage available through this date (debugging view only).",
+    ),
+    last: int | None = typer.Option(None, "--last", min=1, help="Show the last N timeline rows."),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write the result to CSV."),
+) -> None:
+    """Show stored values; --as-of is only a debugging view, not the future as-of layer."""
+    config = load_settings()
+    _require_fred_key(config)
+    known = {item.id for item in load_macro_series()}
+    normalized_id = series_id.upper()
+    if normalized_id not in known:
+        raise typer.BadParameter(
+            f"not found in configs/macro_series.yaml: {normalized_id}", param_hint="SERIES"
+        )
+    db_path = Path(config.settings.data_dir) / "store.duckdb"
+    if not db_path.is_file():
+        result = pd.DataFrame(columns=["event_time", "value", "available_time", "clipped"])
+    else:
+        with Store(config.settings.data_dir, read_only=True) as store:
+            result = macro_timeline(store, normalized_id, as_of=as_of, last=last)
+    if csv_path is not None:
+        result.to_csv(csv_path, index=False)
+    if result.empty:
+        typer.echo(f"No stored observations for {normalized_id}.")
+    else:
+        typer.echo(result.to_string(index=False))
 
 
 def _require_edgar_email(config: object) -> str:

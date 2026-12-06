@@ -1,0 +1,72 @@
+- id: DFF
+  name: Federal Funds Effective Rate
+  mode: daily
+- id: DFEDTARU
+  name: Federal Funds Target Range - Upper Limit
+  mode: daily
+- id: DFEDTARL
+  name: Federal Funds Target Range - Lower Limit
+  mode: daily
+- id: DGS3MO
+  name: Market Yield on U.S. Treasury Securities at 3-Month Constant Maturity
+  mode: daily
+- id: DGS2
+  name: Market Yield on U.S. Treasury Securities at 2-Year Constant Maturity
+  mode: daily
+- id: DGS10
+  name: Market Yield on U.S. Treasury Securities at 10-Year Constant Maturity
+  mode: daily
+- id: T10Y2Y
+  name: 10-Year Treasury Constant Maturity Minus 2-Year Treasury Constant Maturity
+  mode: daily
+- id: T10Y3M
+  name: 10-Year Treasury Constant Maturity Minus 3-Month Treasury Constant Maturity
+  mode: daily
+- id: T5YIE
+  name: 5-Year Breakeven Inflation Rate
+  mode: daily
+- id: VIXCLS
+  name: CBOE Volatility Index
+  mode: daily
+- id: DTWEXBGS
+  name: Nominal Broad U.S. Dollar Index
+  mode: daily
+- id: DCOILWTICO
+  name: "Crude Oil Prices: West Texas Intermediate"
+  mode: daily
+- id: DCOILBRENTEU
+  name: "Crude Oil Prices: Brent - Europe"
+  mode: daily
+- id: BAMLH0A0HYM2
+  name: ICE BofA US High Yield Index Option-Adjusted Spread
+  mode: daily
+- id: USEPUINDXD
+  name: Economic Policy Uncertainty Index for United States
+  mode: daily
+- id: WLEMUINDXD
+  name: Equity Market-related Economic Uncertainty Index for United States
+  mode: daily
+- id: CPIAUCSL
+  name: "Consumer Price Index for All Urban Consumers: All Items"
+  mode: vintage
+- id: CPILFESL
+  name: "Consumer Price Index for All Urban Consumers: All Items Less Food and Energy"
+  mode: vintage
+- id: PCEPILFE
+  name: Personal Consumption Expenditures Excluding Food and Energy
+  mode: vintage
+- id: UNRATE
+  name: Civilian Unemployment Rate
+  mode: vintage
+- id: PAYEMS
+  name: All Employees, Total Nonfarm
+  mode: vintage
+- id: ICSA
+  name: Initial Claims
+  mode: vintage
+- id: INDPRO
+  name: "Industrial Production: Total Index"
+  mode: vintage
+- id: GDPC1
+  name: Real Gross Domestic Product
+  mode: vintage

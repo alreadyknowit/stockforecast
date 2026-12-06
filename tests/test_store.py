@@ -158,13 +158,6 @@ def test_legacy_observation_store_migrates_and_preserves_same_time_variants(
         ({"source": ""}, "source must not be empty or null"),
         ({"available_time": None}, "available_time must not be null"),
         ({"event_time": None}, "event_time must not be null"),
-        (
-            {
-                "available_time": datetime(2025, 1, 4, tzinfo=timezone.utc),
-                "fetched_at": datetime(2025, 1, 3, tzinfo=timezone.utc),
-            },
-            "available_time cannot be later than fetched_at",
-        ),
         ({"scope": "industry"}, "unknown scope"),
     ],
 )
@@ -176,6 +169,16 @@ def test_observation_validation_rejects_bad_rows(
     with pytest.raises(ValueError, match=message):
         temporary_store.write_observations(observation_frame(**overrides), "run-1")
     assert temporary_store.table_counts()["observations"] == 0
+
+
+def test_available_time_may_be_after_fetch_time_for_configured_daily_lag(
+    temporary_store: Store,
+) -> None:
+    row = observation_frame(
+        available_time=datetime(2025, 1, 4, 23, 59, 59, tzinfo=timezone.utc),
+        fetched_at=datetime(2025, 1, 3, 12, tzinfo=timezone.utc),
+    )
+    assert temporary_store.write_observations(row, "run-1")["inserted"] == 1
 
 
 @pytest.mark.parametrize("status", ["MISSING", "ERROR"])

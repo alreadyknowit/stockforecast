@@ -9,3 +9,5 @@ price_buffer_days: 14
 price_symbol_delay_seconds: 0.25
 edgar_history_days_before_grid: 800
 edgar_max_requests_per_second: 5
+fred_max_requests_per_second: 2
+macro_history_days_before_grid: 800

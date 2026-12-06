@@ -297,8 +297,6 @@ class Store:
             normalized_event_time = _as_date(event_time, f"{prefix}event_time")
             normalized_available_time = _as_utc_naive(available_time, f"{prefix}available_time")
             normalized_fetched_at = _as_utc_naive(fetched_at, f"{prefix}fetched_at")
-            if normalized_available_time > normalized_fetched_at:
-                raise ValueError(f"{prefix}available_time cannot be later than fetched_at")
 
             values = (
                 str(scope),

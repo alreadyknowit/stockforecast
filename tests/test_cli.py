@@ -12,7 +12,7 @@ def test_version_command() -> None:
 
 
 def test_config_show_command_masks_api_keys(monkeypatch) -> None:
-    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    monkeypatch.setenv("FRED_API_KEY", "")
     result = runner.invoke(app, ["config", "show"])
     assert result.exit_code == 0
     assert "window_weeks" in result.stdout
