@@ -70,3 +70,15 @@
 - id: GDPC1
   name: Real Gross Domestic Product
   mode: vintage
+- id: FEDTARMD
+  name: Federal Funds Target Rate - Median SEP Projection
+  mode: vintage
+- id: FEDTARMDLR
+  name: Federal Funds Target Rate - Longer-Run Median SEP Projection
+  mode: vintage
+- id: FEDTARCTM
+  name: Federal Funds Target Rate - Central Tendency Midpoint SEP Projection
+  mode: vintage
+- id: FEDTARCTMLR
+  name: Federal Funds Target Rate - Longer-Run Central Tendency Midpoint SEP Projection
+  mode: vintage

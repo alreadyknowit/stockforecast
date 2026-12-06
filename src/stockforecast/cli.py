@@ -35,7 +35,16 @@ from stockforecast.ingest.fred import (
     macro_timeline,
 )
 from stockforecast.ingest.prices import fetch_prices
-from stockforecast.settings import load_settings
+from stockforecast.ingest.spf import (
+    SPF_DATASET,
+    SPFClient,
+    SPFRequestError,
+    fed_summary_lines,
+    fetch_spf,
+    read_workbook_layout,
+    write_layout_markdown,
+)
+from stockforecast.settings import PROJECT_ROOT, load_settings
 from stockforecast.store import Store
 
 app = typer.Typer(help="Tools for the stockforecast project.", no_args_is_help=True)
@@ -46,6 +55,8 @@ fetch_app = typer.Typer(help="Fetch data from configured sources.", no_args_is_h
 prices_app = typer.Typer(help="Inspect stored daily prices.", no_args_is_help=True)
 edgar_app = typer.Typer(help="Inspect stored SEC EDGAR data.", no_args_is_help=True)
 macro_app = typer.Typer(help="Inspect stored FRED macroeconomic data.", no_args_is_help=True)
+spf_app = typer.Typer(help="Inspect Philadelphia Fed SPF data.", no_args_is_help=True)
+fed_app = typer.Typer(help="Debug stored SPF and SEP forecasts.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(store_app, name="store")
 app.add_typer(report_app, name="report")
@@ -53,6 +64,8 @@ app.add_typer(fetch_app, name="fetch")
 app.add_typer(prices_app, name="prices")
 app.add_typer(edgar_app, name="edgar")
 app.add_typer(macro_app, name="macro")
+app.add_typer(spf_app, name="spf")
+app.add_typer(fed_app, name="fed")
 
 
 @app.command()
@@ -402,6 +415,150 @@ def macro_show(
         typer.echo(result.to_string(index=False))
 
 
+def _require_spf_email(config: object) -> str:
+    secret = config.secrets.get("SEC_USER_AGENT_EMAIL")
+    email = secret.get_secret_value().strip() if secret else ""
+    if not email:
+        raise typer.BadParameter(
+            "SEC_USER_AGENT_EMAIL is missing; set it in .env before running SPF commands"
+        )
+    return email
+
+
+@fetch_app.command("fed")
+def fetch_fed_command(
+    retry_missing: bool = typer.Option(False, "--retry-missing"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Fetch release-matched SPF forecasts and report SEP fetch guidance."""
+    config = load_settings()
+    email = _require_spf_email(config)
+    today = date.today()
+    start, end = macro_range(
+        today,
+        config.settings.warmup_weeks,
+        config.settings.window_weeks,
+        config.settings.macro_history_days_before_grid,
+    )
+    data_dir = Path(config.settings.data_dir)
+    if dry_run:
+        store_path = data_dir / "store.duckdb"
+        store = Store(data_dir, read_only=True) if store_path.is_file() else None
+        try:
+            if store is None:
+                typer.echo(f"SPF: WOULD check release dates for {start} through {end}")
+            else:
+                keys = store.connection.execute(
+                    "SELECT key FROM coverage WHERE scope = 'global' AND dataset = ? "
+                    "UNION SELECT key FROM observations WHERE scope = 'global' AND dataset = ?",
+                    [SPF_DATASET, SPF_DATASET],
+                ).fetchall()
+                known_keys = sorted({str(row[0]) for row in keys})
+                if not known_keys:
+                    typer.echo(f"SPF: WOULD check release dates for {start} through {end}")
+                for key in known_keys:
+                    ranges = store.missing_ranges(
+                        "global", SPF_DATASET, key, start, end, retry_missing=retry_missing
+                    )
+                    if not ranges:
+                        typer.echo(f"SPF {key}: no ranges would be fetched")
+                    else:
+                        formatted = ", ".join(f"{left} through {right}" for left, right in ranges)
+                        typer.echo(f"SPF {key}: WOULD check release dates for {formatted}")
+            typer.echo("Dry run complete; no network requests or writes made.")
+        finally:
+            if store is not None:
+                store.close()
+    else:
+        client = SPFClient(email)
+        with Store(data_dir) as store:
+            summary = fetch_spf(
+                store,
+                start,
+                end,
+                client,
+                data_dir / "cache",
+                retry_missing=retry_missing,
+            )
+        if summary.nothing_to_fetch:
+            typer.echo("SPF: nothing to fetch; all requested ranges have coverage.")
+        else:
+            typer.echo(
+                f"SPF: release dates checked for {start} through {end}; "
+                f"releases due={', '.join(summary.releases_due) or 'none'}; "
+                f"workbook downloaded={'yes' if summary.downloaded_workbook else 'no'}; "
+                f"cached workbook used={'yes' if summary.used_cached_workbook else 'no'}; "
+                f"keys processed={summary.keys_processed}; rows written={summary.rows_written}"
+            )
+        if summary.skipped_sheets:
+            typer.echo(
+                "  Skipped sheets without YEAR/QUARTER: "
+                f"{', '.join(summary.skipped_sheets)}"
+            )
+        for reason in summary.missing:
+            typer.echo(f"  MISSING: {reason}")
+        for reason in summary.errors:
+            typer.echo(f"  ERROR: {reason}")
+        if summary.footnotes:
+            typer.echo("Release schedule footnotes:")
+            typer.echo(summary.footnotes)
+    typer.echo(
+        "For SEP vintages, run: python -m stockforecast fetch macro "
+        "--series FEDTARMD,FEDTARMDLR,FEDTARCTM,FEDTARCTMLR"
+    )
+
+
+@spf_app.command("inspect")
+def spf_inspect() -> None:
+    """Download and print the live meanLevel.xlsx worksheet layout."""
+    config = load_settings()
+    email = _require_spf_email(config)
+    data_dir = Path(config.settings.data_dir)
+    client = SPFClient(email)
+    try:
+        workbook_path = client.get_mean_level_workbook(data_dir / "cache")
+        sheets = read_workbook_layout(workbook_path)
+    except SPFRequestError as error:
+        raise typer.BadParameter(str(error)) from error
+    layout_path = PROJECT_ROOT / "docs" / "spf_layout.md"
+    write_layout_markdown(sheets, layout_path)
+    for sheet in sheets:
+        headers = ", ".join(sheet.headers) if sheet.headers else "(none)"
+        typer.echo(f"Sheet: {sheet.name}")
+        typer.echo(f"  Headers: {headers}")
+        typer.echo(f"  Rows: {len(sheet.rows)}")
+        typer.echo(
+            f"  First (YEAR, QUARTER): {sheet.first_survey or 'N/A'}; "
+            f"last: {sheet.last_survey or 'N/A'}"
+        )
+    typer.echo(f"Workbook cached at: {workbook_path}")
+    typer.echo(f"Layout written to: {layout_path}")
+
+
+@fed_app.command("summary")
+def fed_summary(
+    as_of: date | None = typer.Option(None, "--as-of", help="Known information cutoff date."),
+) -> None:
+    """Show the latest stored SPF and SEP vintages known by a date."""
+    reference_day = as_of or date.today()
+    data_dir = Path(load_settings().settings.data_dir)
+    store_path = data_dir / "store.duckdb"
+    if not store_path.is_file():
+        missing_lines = (
+            f"As of: {reference_day.isoformat()}",
+            "SPF:",
+            "  NONE KNOWN",
+            "SEP:",
+            "  NONE KNOWN",
+        )
+        for line in missing_lines:
+            typer.echo(line)
+        return
+    with Store(data_dir, read_only=True) as store:
+        for line in fed_summary_lines(store, reference_day):
+            typer.echo(line)
+
+
 def _require_edgar_email(config: object) -> str:
     secret = config.secrets.get("SEC_USER_AGENT_EMAIL")
     email = secret.get_secret_value().strip() if secret else ""
@@ -671,6 +828,32 @@ def store_info() -> None:
         for table, count in store.table_counts().items():
             typer.echo(f"{table}: {count}")
         typer.echo(f"Distinct (scope, dataset, key): {store.distinct_observation_keys()}")
+
+
+@store_app.command("purge-coverage")
+def store_purge_coverage(
+    dataset: str = typer.Option(..., "--dataset", help="Coverage dataset to purge."),
+    status: str | None = typer.Option(None, "--status", help="Limit to one coverage status."),
+    reason_prefix: str | None = typer.Option(
+        None, "--reason-prefix", help="Limit to reasons beginning with this text."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Confirm deletion of matching coverage rows."),
+) -> None:
+    """Delete matching coverage rows only; observations are never removed."""
+    if not yes:
+        raise typer.BadParameter("pass --yes to delete matching coverage rows")
+    data_dir = load_settings().settings.data_dir
+    try:
+        with Store(data_dir) as store:
+            deleted = store.purge_coverage(
+                dataset,
+                status=status,
+                reason_prefix=reason_prefix,
+            )
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    row_label = "row" if deleted == 1 else "rows"
+    typer.echo(f"Deleted {deleted} coverage {row_label} for dataset {dataset}.")
 
 
 @report_app.command("coverage")

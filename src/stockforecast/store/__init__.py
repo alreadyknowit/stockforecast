@@ -389,6 +389,42 @@ class Store:
             ],
         )
 
+    def purge_coverage(
+        self,
+        dataset: str,
+        *,
+        status: str | None = None,
+        reason_prefix: str | None = None,
+    ) -> int:
+        """Delete matching coverage-ledger rows without touching observations."""
+        if not isinstance(dataset, str) or not dataset.strip():
+            raise ValueError("dataset must not be empty")
+        filters = ["dataset = ?"]
+        parameters: list[Any] = [dataset.strip()]
+        if status is not None:
+            normalized_status = status.upper() if isinstance(status, str) else ""
+            if normalized_status not in STATUSES:
+                raise ValueError(f"status must be one of {', '.join(sorted(STATUSES))}")
+            filters.append("status = ?")
+            parameters.append(normalized_status)
+        if reason_prefix is not None:
+            if not isinstance(reason_prefix, str) or not reason_prefix:
+                raise ValueError("reason_prefix must not be empty")
+            filters.append("reason IS NOT NULL AND substr(reason, 1, ?) = ?")
+            parameters.extend((len(reason_prefix), reason_prefix))
+
+        where_clause = " AND ".join(filters)
+        count = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM coverage WHERE {where_clause}", parameters
+            ).fetchone()[0]
+        )
+        if count:
+            self.connection.execute(
+                f"DELETE FROM coverage WHERE {where_clause}", parameters
+            )
+        return count
+
     def missing_ranges(
         self,
         scope: str,

@@ -203,6 +203,94 @@ def test_record_coverage_reason_and_report_merges_adjacent_rows(temporary_store:
     assert report.loc[0, "reasons"] == "No history"
 
 
+def test_purge_coverage_filters_ledger_rows_and_preserves_observations(
+    temporary_store: Store,
+) -> None:
+    record_coverage(
+        temporary_store,
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        "MISSING",
+        "no release date known for survey 1989Q4",
+    )
+    record_coverage(
+        temporary_store, date(2025, 1, 3), date(2025, 1, 4), "MISSING", "Other missing"
+    )
+    record_coverage(
+        temporary_store,
+        date(2025, 1, 5),
+        date(2025, 1, 6),
+        "ERROR",
+        "no release date known but request failed",
+    )
+    temporary_store.write_observations(observation_frame(), "run-1")
+
+    deleted = temporary_store.purge_coverage(
+        "price_daily", status="MISSING", reason_prefix="no release date known"
+    )
+
+    assert deleted == 1
+    remaining = temporary_store.coverage_report(dataset="price_daily")
+    assert set(remaining["status"]) == {"MISSING", "ERROR"}
+    assert temporary_store.table_counts()["observations"] == 1
+
+
+def test_purge_coverage_requires_yes_and_cli_deletes_only_matching_rows(
+    temporary_data_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli,
+        "load_settings",
+        lambda: SimpleNamespace(settings=SimpleNamespace(data_dir=temporary_data_dir)),
+    )
+    with Store(temporary_data_dir) as store:
+        record_coverage(
+            store,
+            date(2025, 1, 1),
+            date(2025, 1, 2),
+            "MISSING",
+            "no release date known for survey 1989Q4",
+        )
+        store.write_observations(observation_frame(), "run-1")
+
+    refused = runner.invoke(
+        cli.app,
+        [
+            "store",
+            "purge-coverage",
+            "--dataset",
+            "price_daily",
+            "--status",
+            "MISSING",
+            "--reason-prefix",
+            "no release date known",
+        ],
+    )
+    assert refused.exit_code != 0
+    with Store(temporary_data_dir, read_only=True) as store:
+        assert len(store.coverage_report(dataset="price_daily")) == 1
+
+    result = runner.invoke(
+        cli.app,
+        [
+            "store",
+            "purge-coverage",
+            "--dataset",
+            "price_daily",
+            "--status",
+            "MISSING",
+            "--reason-prefix",
+            "no release date known",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Deleted 1 coverage row" in result.output
+    with Store(temporary_data_dir, read_only=True) as store:
+        assert store.coverage_report(dataset="price_daily").empty
+        assert store.table_counts()["observations"] == 1
+
+
 def test_missing_ranges_ok_coverage_leaves_only_uncovered_tail(temporary_store: Store) -> None:
     record_coverage(temporary_store, date(2025, 1, 1), date(2025, 3, 31), "OK")
 

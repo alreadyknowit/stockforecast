@@ -167,6 +167,43 @@ def test_vintage_rows_keep_revisions_and_macro_show_filters_as_of(
     assert after_revision["value"].tolist() == [101.0]
 
 
+def test_macro_show_as_of_selects_each_observations_latest_sparse_vintage(
+    temporary_store: Store,
+) -> None:
+    client = FakeFredClient(
+        observations={
+            "CPIAUCSL": [
+                _vintage_row("2025-01-01", "2025-03-19", 3.9, "9999-12-31"),
+                _vintage_row("2026-01-01", "2025-03-19", 3.4, "9999-12-31"),
+                _vintage_row("2027-01-01", "2025-03-19", 3.1, "9999-12-31"),
+                _vintage_row("2026-01-01", "2025-06-18", 3.6, "9999-12-31"),
+                _vintage_row("2027-01-01", "2025-06-18", 3.4, "9999-12-31"),
+            ]
+        }
+    )
+    _fetch(
+        temporary_store,
+        client,
+        [_vintage()],
+        date(2025, 3, 19),
+        date(2025, 6, 18),
+    )
+
+    after_june = macro_timeline(temporary_store, "CPIAUCSL", as_of=date(2025, 6, 30))
+    assert after_june["value"].tolist() == [3.9, 3.6, 3.4]
+    assert after_june["available_time"].dt.date.tolist() == [
+        date(2025, 3, 19),
+        date(2025, 6, 18),
+        date(2025, 6, 18),
+    ]
+
+    between = macro_timeline(temporary_store, "CPIAUCSL", as_of=date(2025, 4, 15))
+    assert between["value"].tolist() == [3.9, 3.4, 3.1]
+    assert macro_timeline(
+        temporary_store, "CPIAUCSL", as_of=date(2025, 3, 18)
+    ).empty
+
+
 def test_vintage_clipped_rows_are_flagged(temporary_store: Store) -> None:
     start = date(2025, 2, 1)
     client = FakeFredClient(
@@ -364,8 +401,14 @@ def test_fred_client_retries_http_500_four_times() -> None:
 def test_config_has_expected_series_and_no_recession_indicator() -> None:
     configured = load_macro_series()
     ids = {series.id for series in configured}
-    assert len(ids) == 24
+    assert len(ids) == 28
     assert not any(series_id.startswith("USREC") for series_id in ids)
+
+
+def test_sep_series_load_as_vintage_mode() -> None:
+    configured = {series.id: series for series in load_macro_series()}
+    for series_id in ("FEDTARMD", "FEDTARMDLR", "FEDTARCTM", "FEDTARCTMLR"):
+        assert configured[series_id].mode == "vintage"
 
 
 def test_missing_fred_api_key_stops_dry_run_before_client_or_requests(
