@@ -7,3 +7,5 @@ lag_weeks_for_weight_learning: 12
 benchmarks: [SPY, QQQ]
 price_buffer_days: 14
 price_symbol_delay_seconds: 0.25
+edgar_history_days_before_grid: 800
+edgar_max_requests_per_second: 5

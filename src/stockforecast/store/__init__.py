@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import uuid
 from collections.abc import Iterable
@@ -29,6 +31,7 @@ OBSERVATION_COLUMNS = (
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS observations (
+    observation_id VARCHAR NOT NULL PRIMARY KEY,
     scope VARCHAR NOT NULL,
     dataset VARCHAR NOT NULL,
     key VARCHAR NOT NULL,
@@ -39,8 +42,7 @@ CREATE TABLE IF NOT EXISTS observations (
     value_text VARCHAR,
     source VARCHAR NOT NULL,
     fetched_at TIMESTAMP NOT NULL,
-    run_id VARCHAR NOT NULL,
-    PRIMARY KEY (scope, dataset, key, field, event_time, available_time)
+    run_id VARCHAR NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS coverage (
@@ -154,6 +156,58 @@ class Store:
     def initialize(self) -> None:
         """Create all tables and constraints, safely on repeated calls."""
         self.connection.execute(_SCHEMA)
+        columns = {
+            row[1]
+            for row in self.connection.execute("PRAGMA table_info('observations')").fetchall()
+        }
+        if "observation_id" not in columns:
+            self._migrate_observations()
+
+    def _migrate_observations(self) -> None:
+        """Move legacy rows to a content key that can preserve unit variants."""
+        self.connection.execute(
+            """
+            CREATE TABLE observations_new (
+                observation_id VARCHAR NOT NULL PRIMARY KEY,
+                scope VARCHAR NOT NULL,
+                dataset VARCHAR NOT NULL,
+                key VARCHAR NOT NULL,
+                field VARCHAR NOT NULL,
+                event_time DATE NOT NULL,
+                available_time TIMESTAMP NOT NULL,
+                value_num DOUBLE,
+                value_text VARCHAR,
+                source VARCHAR NOT NULL,
+                fetched_at TIMESTAMP NOT NULL,
+                run_id VARCHAR NOT NULL
+            )
+            """
+        )
+        rows = self.connection.execute(
+            """
+            SELECT scope, dataset, key, field, event_time, available_time, value_num,
+                   value_text, source, fetched_at, run_id
+            FROM observations
+            """
+        ).fetchall()
+        migrated = [(self._observation_id(row[:9]), *row) for row in rows]
+        if migrated:
+            self.connection.executemany(
+                "INSERT INTO observations_new VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                migrated,
+            )
+        self.connection.execute("DROP TABLE observations")
+        self.connection.execute("ALTER TABLE observations_new RENAME TO observations")
+
+    @staticmethod
+    def _observation_id(identity: tuple[Any, ...]) -> str:
+        """Build a stable identity from a fact and its stored metadata."""
+        normalized = [
+            value.isoformat() if isinstance(value, (date, datetime)) else value
+            for value in identity
+        ]
+        encoded = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"), default=str)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     def begin_run(self, command: str) -> str:
         """Record a new fetch or storage command and return its run identifier."""
@@ -246,21 +300,20 @@ class Store:
             if normalized_available_time > normalized_fetched_at:
                 raise ValueError(f"{prefix}available_time cannot be later than fetched_at")
 
-            prepared.append(
-                (
-                    str(scope),
-                    str(dataset),
-                    str(key),
-                    str(field),
-                    normalized_event_time,
-                    normalized_available_time,
-                    normalized_value_num,
-                    None if _is_null(value_text) else str(value_text),
-                    str(source),
-                    normalized_fetched_at,
-                    run_id,
-                )
+            values = (
+                str(scope),
+                str(dataset),
+                str(key),
+                str(field),
+                normalized_event_time,
+                normalized_available_time,
+                normalized_value_num,
+                None if _is_null(value_text) else str(value_text),
+                str(source),
+                normalized_fetched_at,
+                run_id,
             )
+            prepared.append((self._observation_id(values[:9]), *values))
 
         if not prepared:
             return {"inserted": 0, "skipped": 0}
@@ -269,10 +322,10 @@ class Store:
         self.connection.executemany(
             """
             INSERT INTO observations (
-                scope, dataset, key, field, event_time, available_time,
+                observation_id, scope, dataset, key, field, event_time, available_time,
                 value_num, value_text, source, fetched_at, run_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (scope, dataset, key, field, event_time, available_time) DO NOTHING
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (observation_id) DO NOTHING
             """,
             prepared,
         )
@@ -376,7 +429,8 @@ class Store:
         for start, next_start in zip(ordered_boundaries, ordered_boundaries[1:]):
             end = next_start - timedelta(days=1)
             active_statuses = {
-                status for covered_start, covered_end, status in clipped
+                status
+                for covered_start, covered_end, status in clipped
                 if covered_start <= start and covered_end >= end
             }
             has_ok = "OK" in active_statuses
@@ -449,7 +503,9 @@ class Store:
             SELECT scope, dataset, key, status, range_start, range_end, source,
                    reason, row_count
             FROM coverage
-            """ + where + " ORDER BY scope, dataset, key, status, range_start, range_end",
+            """
+            + where
+            + " ORDER BY scope, dataset, key, status, range_start, range_end",
             parameters,
         ).fetchall()
         grouped: dict[tuple[str, str, str, str], list[tuple[Any, ...]]] = {}

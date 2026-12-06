@@ -14,6 +14,17 @@ from stockforecast.calendar_utils import (
     trading_days,
     weekly_grid,
 )
+from stockforecast.ingest.edgar import (
+    FACT_DATASET,
+    FILING_DATASET,
+    EdgarClient,
+    fact_overview,
+    fact_timeline,
+    fetch_edgar,
+    filing_overview,
+    load_concepts,
+    read_ticker_cache,
+)
 from stockforecast.ingest.prices import fetch_prices
 from stockforecast.settings import load_settings
 from stockforecast.store import Store
@@ -24,11 +35,13 @@ store_app = typer.Typer(help="Initialize and inspect the local DuckDB store.", n
 report_app = typer.Typer(help="Print stored-data reports.", no_args_is_help=True)
 fetch_app = typer.Typer(help="Fetch data from configured sources.", no_args_is_help=True)
 prices_app = typer.Typer(help="Inspect stored daily prices.", no_args_is_help=True)
+edgar_app = typer.Typer(help="Inspect stored SEC EDGAR data.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(store_app, name="store")
 app.add_typer(report_app, name="report")
 app.add_typer(fetch_app, name="fetch")
 app.add_typer(prices_app, name="prices")
+app.add_typer(edgar_app, name="edgar")
 
 
 @app.command()
@@ -46,9 +59,7 @@ def config_show() -> None:
         typer.echo(f"  {key}: {value}")
     typer.echo("Tickers:")
     for ticker in resolved.tickers:
-        typer.echo(
-            f"  {ticker.ticker}: sector={ticker.sector}, sector_etf={ticker.sector_etf}"
-        )
+        typer.echo(f"  {ticker.ticker}: sector={ticker.sector}, sector_etf={ticker.sector_etf}")
 
 
 @app.command()
@@ -94,8 +105,7 @@ def _price_symbols(config: object, ticker_filter: list[str] | None) -> list[tupl
     if unknown:
         raise typer.BadParameter(f"not found in configs/tickers.yaml: {', '.join(unknown)}")
     selected = [
-        ticker for ticker in configured_tickers
-        if wanted is None or ticker.ticker.upper() in wanted
+        ticker for ticker in configured_tickers if wanted is None or ticker.ticker.upper() in wanted
     ]
     result = [("ticker", ticker.ticker.upper()) for ticker in selected]
     result.extend(sorted({("sector", ticker.sector_etf.upper()) for ticker in selected}))
@@ -203,6 +213,194 @@ def fetch_prices_command(
     _print_fetch_summaries(summaries)
 
 
+def _require_edgar_email(config: object) -> str:
+    secret = config.secrets.get("SEC_USER_AGENT_EMAIL")
+    email = secret.get_secret_value().strip() if secret else ""
+    if not email:
+        raise typer.BadParameter(
+            "SEC_USER_AGENT_EMAIL is missing; set it in .env before running EDGAR commands"
+        )
+    return email
+
+
+def _edgar_tickers(tickers: str | None, configured: list[object]) -> list[str]:
+    if tickers is None:
+        return [item.ticker.upper() for item in configured]
+    selected = [value.strip().upper() for value in tickers.split(",") if value.strip()]
+    if not selected:
+        raise typer.BadParameter("--tickers must contain at least one ticker")
+    return list(dict.fromkeys(selected))
+
+
+def _edgar_range(config: object) -> tuple[date, date]:
+    today = date.today()
+    grid = weekly_grid(
+        today,
+        warmup_weeks=config.settings.warmup_weeks,
+        window_weeks=config.settings.window_weeks,
+    )
+    first_grid_date = grid[0].date if grid else last_complete_friday(today)
+    start = first_grid_date - timedelta(days=config.settings.edgar_history_days_before_grid)
+    return start, today
+
+
+def _print_edgar_summaries(summaries: list[object]) -> None:
+    for summary in summaries:
+        if summary.nothing_to_fetch:
+            typer.echo(f"ticker/{summary.ticker}: nothing to fetch")
+            continue
+        typer.echo(
+            f"ticker/{summary.ticker}: facts written={summary.facts_written}, "
+            f"configured tags found={summary.distinct_tags}/{summary.configured_tag_count}, "
+            f"filings written={summary.filings_written}"
+        )
+        if summary.filings_by_form:
+            counts = ", ".join(
+                f"{form}={count}" for form, count in sorted(summary.filings_by_form.items())
+            )
+            typer.echo(f"  filings by form: {counts}")
+        for reason in summary.missing:
+            typer.echo(f"  MISSING: {reason}")
+        for reason in summary.errors:
+            typer.echo(f"  ERROR: {reason}")
+
+
+@fetch_app.command("edgar")
+def fetch_edgar_command(
+    tickers: str | None = typer.Option(None, "--tickers", help="Comma-separated stock tickers."),
+    retry_missing: bool = typer.Option(False, "--retry-missing"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Fetch SEC filing lists and configured XBRL company facts."""
+    config = load_settings()
+    email = _require_edgar_email(config)
+    selected = _edgar_tickers(tickers, config.tickers)
+    start, end = _edgar_range(config)
+    data_dir = Path(config.settings.data_dir)
+    concepts = load_concepts()
+
+    if dry_run:
+        cache = read_ticker_cache(data_dir)
+        if cache is None:
+            typer.echo(
+                "company_tickers: WOULD GET https://www.sec.gov/files/company_tickers.json "
+                "(cache missing or older than 7 days)"
+            )
+        store_path = data_dir / "store.duckdb"
+        store = Store(data_dir, read_only=True) if store_path.is_file() else None
+        try:
+            for ticker in selected:
+                ranges_by_dataset = {}
+                for dataset in (FILING_DATASET, FACT_DATASET):
+                    ranges_by_dataset[dataset] = (
+                        store.missing_ranges(
+                            "ticker",
+                            dataset,
+                            ticker,
+                            start,
+                            end,
+                            retry_missing=retry_missing,
+                        )
+                        if store is not None
+                        else [(start, end)]
+                    )
+                if not any(ranges_by_dataset.values()):
+                    typer.echo(f"ticker/{ticker}: no ranges would be fetched")
+                    continue
+                if cache is not None and ticker not in cache:
+                    typer.echo(
+                        f"ticker/{ticker}: MISSING ticker not found in SEC company list "
+                        "(would record; no issuer requests)"
+                    )
+                    continue
+                range_text = ", ".join(
+                    f"{left} through {right}"
+                    for ranges in ranges_by_dataset.values()
+                    for left, right in ranges
+                )
+                if cache is None:
+                    typer.echo(
+                        f"ticker/{ticker}: after ticker mapping, WOULD GET submissions and "
+                        f"companyfacts for {range_text}"
+                    )
+                else:
+                    cik = cache[ticker]
+                    typer.echo(f"ticker/{ticker} CIK {cik}: WOULD GET submissions")
+                    if ranges_by_dataset[FACT_DATASET]:
+                        typer.echo(
+                            f"  WOULD GET companyfacts for {ranges_by_dataset[FACT_DATASET]}"
+                        )
+        finally:
+            if store is not None:
+                store.close()
+        typer.echo("Dry run complete; no network requests or writes made.")
+        return
+
+    client = EdgarClient(
+        email,
+        max_requests_per_second=config.settings.edgar_max_requests_per_second,
+    )
+    with Store(data_dir) as store:
+        summaries = fetch_edgar(
+            store,
+            selected,
+            start,
+            end,
+            data_dir,
+            concepts,
+            client,
+            retry_missing=retry_missing,
+        )
+    _print_edgar_summaries(summaries)
+
+
+@edgar_app.command("show")
+def edgar_show(
+    ticker: str,
+    concept: str | None = typer.Option(None, "--concept", help="Configured taxonomy:tag."),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write the result to CSV."),
+) -> None:
+    """Show stored configured XBRL facts for one ticker."""
+    config = load_settings()
+    _require_edgar_email(config)
+    store_path = Path(config.settings.data_dir) / "store.duckdb"
+    if not store_path.is_file():
+        typer.echo(f"No stored EDGAR data for {ticker.upper()}.")
+        return
+    with Store(config.settings.data_dir, read_only=True) as store:
+        result = fact_timeline(store, ticker, concept) if concept else fact_overview(store, ticker)
+    if csv_path is not None:
+        result.to_csv(csv_path, index=False)
+    if result.empty:
+        typer.echo(f"No stored facts for {ticker.upper()}{f' ({concept})' if concept else ''}.")
+    else:
+        typer.echo(result.to_string(index=False))
+
+
+@edgar_app.command("filings")
+def edgar_filings(
+    ticker: str,
+    form: str | None = typer.Option(None, "--form", help="Filter by SEC form, e.g. 8-K."),
+    items: str | None = typer.Option(None, "--items", help="Filter by 8-K item, e.g. 2.02."),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write the result to CSV."),
+) -> None:
+    """Show stored SEC filing-list rows for one ticker."""
+    config = load_settings()
+    _require_edgar_email(config)
+    store_path = Path(config.settings.data_dir) / "store.duckdb"
+    if not store_path.is_file():
+        typer.echo(f"No stored EDGAR filings for {ticker.upper()}.")
+        return
+    with Store(config.settings.data_dir, read_only=True) as store:
+        result = filing_overview(store, ticker, form.upper() if form else None, items)
+    if csv_path is not None:
+        result.to_csv(csv_path, index=False)
+    if result.empty:
+        typer.echo(f"No stored filings for {ticker.upper()} with the requested filters.")
+    else:
+        typer.echo(result.to_string(index=False))
+
+
 @prices_app.command("weekly")
 def prices_weekly(
     ticker: str,
@@ -255,9 +453,7 @@ def prices_weekly(
                 "trading_date": trading_day,
                 "close": closes.get(trading_day, "MISSING"),
                 "weekly_average_close": (
-                    sum(available_closes) / len(available_closes)
-                    if available_closes
-                    else "MISSING"
+                    sum(available_closes) / len(available_closes) if available_closes else "MISSING"
                 ),
                 "trading_days": len(days_in_week),
             }

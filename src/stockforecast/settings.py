@@ -32,6 +32,8 @@ class ProjectSettings(BaseModel):
     benchmarks: list[str] = Field(default_factory=lambda: ["SPY", "QQQ"])
     price_buffer_days: int = Field(default=14, ge=0)
     price_symbol_delay_seconds: float = Field(default=0.25, ge=0)
+    edgar_history_days_before_grid: int = Field(default=800, ge=0)
+    edgar_max_requests_per_second: float = Field(default=5, gt=0, le=5)
 
 
 class TickerConfig(BaseModel):

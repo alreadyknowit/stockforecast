@@ -1,0 +1,49 @@
+{
+  "cik": 320193,
+  "entityName": "Test Company",
+  "facts": {
+    "us-gaap": {
+      "Revenues": {
+        "label": "Revenue",
+        "description": "Fixture facts for automated tests only.",
+        "units": {
+          "USD": [
+            {
+              "start": "2024-01-01",
+              "end": "2024-12-31",
+              "val": 100000,
+              "accn": "0000000000-25-000001",
+              "fy": 2024,
+              "fp": "FY",
+              "form": "10-K",
+              "filed": "2025-02-01",
+              "frame": "CY2024"
+            },
+            {
+              "start": "2024-01-01",
+              "end": "2024-12-31",
+              "val": 110000,
+              "accn": "0000000000-25-000002",
+              "fy": 2025,
+              "fp": "Q1",
+              "form": "10-Q/A",
+              "filed": "2025-03-01",
+              "frame": "CY2024"
+            },
+            {
+              "start": "2024-01-01",
+              "end": "2024-12-31",
+              "val": 999999,
+              "accn": "0000000000-25-000003",
+              "fy": 2025,
+              "fp": "Q1",
+              "form": "8-K",
+              "filed": "2025-03-02",
+              "frame": "CY2024"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

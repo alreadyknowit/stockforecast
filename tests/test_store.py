@@ -2,6 +2,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import duckdb
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
@@ -93,6 +94,58 @@ def test_two_revisions_with_different_available_times_are_preserved(
     assert temporary_store.write_observations(revision, "run-2")["inserted"] == 1
     values = temporary_store.query_observations()["value_num"].tolist()
     assert values == [243.85, 244.0]
+
+
+def test_legacy_observation_store_migrates_and_preserves_same_time_variants(
+    temporary_data_dir: Path,
+) -> None:
+    temporary_data_dir.mkdir(parents=True)
+    connection = duckdb.connect(str(temporary_data_dir / "store.duckdb"))
+    connection.execute(
+        """
+        CREATE TABLE observations (
+            scope VARCHAR NOT NULL,
+            dataset VARCHAR NOT NULL,
+            key VARCHAR NOT NULL,
+            field VARCHAR NOT NULL,
+            event_time DATE NOT NULL,
+            available_time TIMESTAMP NOT NULL,
+            value_num DOUBLE,
+            value_text VARCHAR,
+            source VARCHAR NOT NULL,
+            fetched_at TIMESTAMP NOT NULL,
+            run_id VARCHAR NOT NULL,
+            PRIMARY KEY (scope, dataset, key, field, event_time, available_time)
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO observations VALUES (
+            'ticker', 'edgar_fact', 'AAPL', 'us-gaap:Revenues', '2025-03-31',
+            '2025-05-01 16:00:00', 10, NULL, 'sec_edgar_companyfacts',
+            '2025-05-02 00:00:00', 'legacy-run'
+        )
+        """
+    )
+    connection.close()
+
+    with Store(temporary_data_dir) as store:
+        legacy = store.query_observations(dataset="edgar_fact", key="AAPL")
+        assert len(legacy) == 1
+        assert legacy.loc[0, "run_id"] == "legacy-run"
+        variant = observation_frame(
+            dataset="edgar_fact",
+            field="us-gaap:Revenues",
+            event_time=date(2025, 3, 31),
+            available_time=datetime(2025, 5, 1, 16, tzinfo=timezone.utc),
+            value_num=11,
+            value_text='{"unit":"USD/share"}',
+            source="sec_edgar_companyfacts",
+            fetched_at=datetime(2025, 5, 2, tzinfo=timezone.utc),
+        )
+        assert store.write_observations(variant, "new-run")["inserted"] == 1
+        assert len(store.query_observations(dataset="edgar_fact", key="AAPL")) == 2
 
 
 @pytest.mark.parametrize(
