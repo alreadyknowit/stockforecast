@@ -1,0 +1,89 @@
+"""Load and validate YAML settings, ticker definitions, and environment secrets."""
+
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+from dotenv import load_dotenv
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_DIR = PROJECT_ROOT / "configs"
+SECRET_ENV_NAMES = (
+    "FRED_API_KEY",
+    "TIINGO_API_KEY",
+    "FINNHUB_API_KEY",
+    "SEC_USER_AGENT_EMAIL",
+)
+
+
+class ProjectSettings(BaseModel):
+    """Validated project-wide settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    window_weeks: int = Field(ge=0)
+    warmup_weeks: int = Field(ge=0)
+    horizon_weeks: int = Field(gt=0)
+    data_dir: Path
+    models_dir: Path
+    lag_weeks_for_weight_learning: int = Field(ge=0)
+
+
+class TickerConfig(BaseModel):
+    """One configured ticker and its sector mapping."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ticker: str
+    sector: str
+    sector_etf: str
+
+
+class ResolvedConfig(BaseModel):
+    """Validated settings, tickers, and API credentials."""
+
+    settings: ProjectSettings
+    tickers: list[TickerConfig]
+    secrets: dict[str, SecretStr | None]
+
+    def public_settings(self) -> dict[str, Any]:
+        """Return display-safe settings with only secret presence exposed."""
+        result = self.settings.model_dump(mode="json")
+        result.update(
+            {
+                name: "set" if secret and secret.get_secret_value() else "not set"
+                for name, secret in self.secrets.items()
+            }
+        )
+        return result
+
+
+def _read_yaml(path: Path) -> Any:
+    with path.open(encoding="utf-8") as stream:
+        return yaml.safe_load(stream)
+
+
+def load_settings(
+    config_dir: Path | str | None = None,
+    env_file: Path | str | None = None,
+) -> ResolvedConfig:
+    """Load the two YAML files and secrets from the process environment or .env."""
+    resolved_config_dir = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG_DIR
+    resolved_env_file = Path(env_file) if env_file is not None else PROJECT_ROOT / ".env"
+    load_dotenv(dotenv_path=resolved_env_file, override=False)
+
+    settings = ProjectSettings.model_validate(_read_yaml(resolved_config_dir / "settings.yaml"))
+    tickers = [
+        TickerConfig.model_validate(item)
+        for item in _read_yaml(resolved_config_dir / "tickers.yaml")
+    ]
+    return ResolvedConfig(
+        settings=settings,
+        tickers=tickers,
+        secrets={
+            name: SecretStr(value) if (value := os.getenv(name)) else None
+            for name in SECRET_ENV_NAMES
+        },
+    )

@@ -1,0 +1,10 @@
+# Replace these placeholders with your own balanced list.
+- ticker: AAPL
+  sector: Technology
+  sector_etf: XLK
+- ticker: XOM
+  sector: Energy
+  sector_etf: XLE
+- ticker: JNJ
+  sector: Health Care
+  sector_etf: XLV

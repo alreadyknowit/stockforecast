@@ -1,0 +1,6 @@
+window_weeks: 104
+warmup_weeks: 60
+horizon_weeks: 12
+data_dir: data
+models_dir: models
+lag_weeks_for_weight_learning: 12
