@@ -29,6 +29,9 @@ class ProjectSettings(BaseModel):
     data_dir: Path
     models_dir: Path
     lag_weeks_for_weight_learning: int = Field(ge=0)
+    benchmarks: list[str] = Field(default_factory=lambda: ["SPY", "QQQ"])
+    price_buffer_days: int = Field(default=14, ge=0)
+    price_symbol_delay_seconds: float = Field(default=0.25, ge=0)
 
 
 class TickerConfig(BaseModel):

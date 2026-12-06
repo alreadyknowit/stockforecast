@@ -4,3 +4,6 @@ horizon_weeks: 12
 data_dir: data
 models_dir: models
 lag_weeks_for_weight_learning: 12
+benchmarks: [SPY, QQQ]
+price_buffer_days: 14
+price_symbol_delay_seconds: 0.25

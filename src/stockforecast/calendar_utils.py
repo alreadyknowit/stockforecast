@@ -1,7 +1,12 @@
 """Weekly date grid helpers for forecast windows."""
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, timedelta
+
+import pandas as pd
+
+from stockforecast.store import Store
 
 
 @dataclass(frozen=True)
@@ -41,3 +46,36 @@ def gradeable_until(today: date, horizon_weeks: int) -> date:
     if horizon_weeks < 0:
         raise ValueError("horizon_weeks must be non-negative")
     return last_complete_friday(today) - timedelta(weeks=horizon_weeks)
+
+
+def trading_days(store: Store, start: date, end: date) -> list[date]:
+    """Return covered SPY trading dates for an inclusive range."""
+    missing = store.missing_ranges(
+        "global", "price_daily", "SPY", start, end, retry_missing=True
+    )
+    if missing:
+        ranges = ", ".join(
+            f"{range_start} through {range_end}" for range_start, range_end in missing
+        )
+        raise ValueError(
+            f"SPY price_daily is not fully covered for {start} through {end} ({ranges}); "
+            "run `stockforecast fetch prices` first."
+        )
+    observations = store.query_observations(
+        scope="global",
+        dataset="price_daily",
+        key="SPY",
+        field="close",
+        event_from=start,
+        event_to=end,
+    )
+    return sorted({pd.Timestamp(value).date() for value in observations["event_time"]})
+
+
+def grid_trading_date(friday: date, trading_dates: list[date]) -> date:
+    """Map a Friday to the latest stored trading date on or before it."""
+    ordered_dates = sorted(trading_dates)
+    index = bisect_right(ordered_dates, friday) - 1
+    if index < 0:
+        raise ValueError(f"No trading date on or before {friday}")
+    return ordered_dates[index]

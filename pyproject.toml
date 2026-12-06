@@ -16,6 +16,8 @@ dependencies = [
     "duckdb>=1.1",
     "pandas>=2.2",
     "pyarrow>=17.0",
+    "yfinance>=0.2.40",
+    "requests>=2.32",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +31,8 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = ["live: tests that make real network requests"]
 
 [tool.ruff]
 line-length = 100

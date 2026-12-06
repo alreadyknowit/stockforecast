@@ -122,12 +122,16 @@ def _merge_ranges(ranges: Iterable[tuple[date, date]]) -> list[tuple[date, date]
 class Store:
     """A single-file DuckDB store with an append-only observation history."""
 
-    def __init__(self, data_dir: Path | str):
+    def __init__(self, data_dir: Path | str, read_only: bool = False):
         self.data_dir = Path(data_dir)
-        self.data_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.data_dir / "store.duckdb"
-        self._connection = duckdb.connect(str(self.db_path))
-        self.initialize()
+        if read_only and not self.db_path.is_file():
+            raise FileNotFoundError(f"Store does not exist: {self.db_path}")
+        if not read_only:
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._connection = duckdb.connect(str(self.db_path), read_only=read_only)
+        if not read_only:
+            self.initialize()
 
     def __enter__(self) -> Store:
         return self
