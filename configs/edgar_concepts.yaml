@@ -31,3 +31,4 @@
 - us-gaap:CashAndCashEquivalentsAtCarryingValue
 - us-gaap:CommonStockSharesOutstanding
 - dei:EntityCommonStockSharesOutstanding
+# Configure taxonomy:tag concepts. Stored fact fields append |unit|duration.

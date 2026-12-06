@@ -256,9 +256,7 @@ def _selected_macro_series(configured: list[object], series_filter: str | None) 
     by_id = {item.id: item for item in configured}
     unknown = sorted(set(selected_ids) - set(by_id))
     if unknown:
-        raise typer.BadParameter(
-            f"not found in configs/macro_series.yaml: {', '.join(unknown)}"
-        )
+        raise typer.BadParameter(f"not found in configs/macro_series.yaml: {', '.join(unknown)}")
     wanted = set(selected_ids)
     return [item for item in configured if item.id in wanted]
 
@@ -311,9 +309,7 @@ def fetch_macro_command(
                         if series.mode == "daily"
                         else f"realtime_start={range_start}&realtime_end={range_end}"
                     )
-                    typer.echo(
-                        f"{series.id}: WOULD GET observations ({endpoint_dates}, offset=0)"
-                    )
+                    typer.echo(f"{series.id}: WOULD GET observations ({endpoint_dates}, offset=0)")
         finally:
             if store is not None:
                 store.close()
@@ -492,8 +488,7 @@ def fetch_fed_command(
             )
         if summary.skipped_sheets:
             typer.echo(
-                "  Skipped sheets without YEAR/QUARTER: "
-                f"{', '.join(summary.skipped_sheets)}"
+                f"  Skipped sheets without YEAR/QUARTER: {', '.join(summary.skipped_sheets)}"
             )
         for reason in summary.missing:
             typer.echo(f"  MISSING: {reason}")
@@ -598,7 +593,7 @@ def _print_edgar_summaries(summaries: list[object]) -> None:
         typer.echo(
             f"ticker/{summary.ticker}: facts written={summary.facts_written}, "
             f"configured tags found={summary.distinct_tags}/{summary.configured_tag_count}, "
-            f"filings written={summary.filings_written}"
+            f"filings written={summary.filings_written}, key conflicts={summary.key_conflicts}"
         )
         if summary.filings_by_form:
             counts = ", ".join(
@@ -704,17 +699,24 @@ def fetch_edgar_command(
 def edgar_show(
     ticker: str,
     concept: str | None = typer.Option(None, "--concept", help="Configured taxonomy:tag."),
+    duration: str | None = typer.Option(None, "--duration"),
     csv_path: Path | None = typer.Option(None, "--csv", help="Write the result to CSV."),
 ) -> None:
     """Show stored configured XBRL facts for one ticker."""
     config = load_settings()
     _require_edgar_email(config)
+    if duration and duration not in {"P3M", "P6M", "P9M", "P12M", "instant"}:
+        raise typer.BadParameter("duration must be P3M, P6M, P9M, P12M, or instant")
     store_path = Path(config.settings.data_dir) / "store.duckdb"
     if not store_path.is_file():
         typer.echo(f"No stored EDGAR data for {ticker.upper()}.")
         return
     with Store(config.settings.data_dir, read_only=True) as store:
-        result = fact_timeline(store, ticker, concept) if concept else fact_overview(store, ticker)
+        result = (
+            fact_timeline(store, ticker, concept, duration)
+            if concept
+            else fact_overview(store, ticker)
+        )
     if csv_path is not None:
         result.to_csv(csv_path, index=False)
     if result.empty:
@@ -856,6 +858,25 @@ def store_purge_coverage(
     typer.echo(f"Deleted {deleted} coverage {row_label} for dataset {dataset}.")
 
 
+@store_app.command("purge-observations")
+def store_purge_observations(
+    dataset: str = typer.Option(..., "--dataset"),
+    scope: str | None = typer.Option(None, "--scope"),
+    key: str | None = typer.Option(None, "--key"),
+    also_coverage: bool = typer.Option(False, "--also-coverage"),
+    yes: bool = typer.Option(False, "--yes"),
+) -> None:
+    """Delete observations for an explicit schema-fix migration."""
+    if not yes:
+        raise typer.BadParameter("pass --yes to delete matching observations")
+    with Store(load_settings().settings.data_dir) as store:
+        counts = store.purge_observations(dataset, scope, key, also_coverage)
+    typer.echo(
+        f"Deleted {counts['observations']} observations and {counts['coverage']} coverage rows "
+        f"for dataset {dataset}."
+    )
+
+
 @report_app.command("coverage")
 def report_coverage(
     scope: str | None = typer.Option(None, "--scope", help="Filter by scope."),
@@ -880,6 +901,11 @@ def report_coverage(
         if csv_path is not None:
             report.to_csv(csv_path, index=False)
         if report.empty:
-            typer.echo("No coverage records yet.")
+            total = store.connection.execute("SELECT COUNT(*) FROM coverage").fetchone()[0]
+            typer.echo(
+                "No coverage records yet."
+                if total == 0
+                else "No coverage records match these filters."
+            )
             return
         typer.echo(report.to_string(index=False))

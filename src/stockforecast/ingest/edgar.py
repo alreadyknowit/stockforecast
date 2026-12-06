@@ -137,6 +137,7 @@ class EdgarTickerSummary:
     ticker: str
     facts_written: int = 0
     filings_written: int = 0
+    key_conflicts: int = 0
     distinct_tags: int = 0
     configured_tag_count: int = 0
     filings_by_form: dict[str, int] = field(default_factory=dict)
@@ -225,6 +226,21 @@ def parse_utc(value: str | datetime) -> datetime:
 def _filed_fallback(value: str) -> datetime:
     filed_date = date.fromisoformat(value[:10])
     return datetime.combine(filed_date, datetime_time(23, 59, 59), tzinfo=timezone.utc)
+
+
+def _duration(start: str | None, end: str) -> str:
+    if not start:
+        return "instant"
+    days = (date.fromisoformat(end[:10]) - date.fromisoformat(start[:10])).days + 1
+    for low, high, code in (
+        (80, 100, "P3M"),
+        (170, 200, "P6M"),
+        (260, 290, "P9M"),
+        (350, 380, "P12M"),
+    ):
+        if low <= days <= high:
+            return code
+    return f"P{days}D"
 
 
 def _parallel_rows(block: dict[str, Any]) -> list[dict[str, Any]]:
@@ -369,7 +385,9 @@ def _fact_observations(
                         "scope": "ticker",
                         "dataset": FACT_DATASET,
                         "key": ticker,
-                        "field": concept,
+                        "field": (
+                            f"{concept}|{unit}|{_duration(entry.get('start'), str(entry['end']))}"
+                        ),
                         "event_time": date.fromisoformat(str(entry["end"])[:10]),
                         "available_time": available_time,
                         "value_num": entry["val"],
@@ -402,7 +420,7 @@ def _filing_observations(
                 "scope": "ticker",
                 "dataset": FILING_DATASET,
                 "key": ticker,
-                "field": filing["form"],
+                "field": f"{filing['form']}:{filing['accession']}",
                 "event_time": date.fromisoformat(filing["event_time"][:10]),
                 "available_time": filing["available_time"],
                 "value_num": 1,
@@ -572,8 +590,8 @@ def fetch_edgar(
                 summary.missing.extend(missing)
                 summary.errors.extend(errors)
                 summary.filings_by_form = {
-                    form: sum(1 for row in rows_in_range if row["field"] == form)
-                    for form in sorted({row["field"] for row in rows_in_range})
+                    form: sum(1 for row in rows_in_range if row["field"].split(":", 1)[0] == form)
+                    for form in sorted({row["field"].split(":", 1)[0] for row in rows_in_range})
                 }
 
             if fact_ranges:
@@ -616,6 +634,9 @@ def fetch_edgar(
                 summary.missing.extend(missing)
                 summary.errors.extend(errors)
             summaries.append(summary)
+        total_conflicts = len(store.key_conflicts.get(run_id, []))
+        for summary in summaries:
+            summary.key_conflicts = total_conflicts
         store.end_run(run_id)
         return summaries
     except Exception as error:
@@ -630,6 +651,7 @@ def fact_overview(store: Store, ticker: str) -> pd.DataFrame:
     )
     if observations.empty:
         return pd.DataFrame(columns=["tag", "fact_count", "first_period_end", "last_period_end"])
+    observations["field"] = observations["field"].str.split("|", n=1).str[0]
     return (
         observations.groupby("field", as_index=False)
         .agg(
@@ -643,11 +665,21 @@ def fact_overview(store: Store, ticker: str) -> pd.DataFrame:
     )
 
 
-def fact_timeline(store: Store, ticker: str, concept: str) -> pd.DataFrame:
+def fact_timeline(
+    store: Store, ticker: str, concept: str, duration: str | None = None
+) -> pd.DataFrame:
     """Return one concept's point-in-time history and mark later revised values."""
     observations = store.query_observations(
-        scope="ticker", dataset=FACT_DATASET, key=ticker.upper(), field=concept
+        scope="ticker", dataset=FACT_DATASET, key=ticker.upper()
     )
+    pieces = (
+        observations["field"].str.split("|", n=2, expand=True) if not observations.empty else None
+    )
+    if pieces is not None:
+        mask = pieces[0].str.startswith(concept)
+        if duration:
+            mask &= pieces[2].eq(duration)
+        observations = observations.loc[mask].copy()
     columns = [
         "start",
         "end",
@@ -656,8 +688,9 @@ def fact_timeline(store: Store, ticker: str, concept: str) -> pd.DataFrame:
         "accession",
         "value",
         "unit",
+        "duration",
         "available_time",
-        "restated",
+        "changed_from",
     ]
     if observations.empty:
         return pd.DataFrame(columns=columns)
@@ -673,18 +706,21 @@ def fact_timeline(store: Store, ticker: str, concept: str) -> pd.DataFrame:
                 "accession": metadata.get("accn"),
                 "value": row.value_num,
                 "unit": metadata.get("unit"),
+                "duration": str(row.field).split("|")[-1],
                 "available_time": pd.Timestamp(row.available_time).tz_localize("UTC"),
                 "accn": metadata.get("accn"),
-                "restated": "",
+                "changed_from": "",
+                "start_key": metadata.get("start"),
             }
         )
     entries.sort(key=lambda row: (row["end"], row["available_time"], row["accn"] or ""))
-    prior_values: dict[tuple[date, str], float] = {}
+    prior_values: dict[tuple[str, str | None, date], tuple[float, str | None]] = {}
     for entry in entries:
-        key = (entry["end"], str(entry["unit"]))
-        if key in prior_values and entry["value"] != prior_values[key]:
-            entry["restated"] = "YES"
-        prior_values[key] = entry["value"]
+        key = (str(entry["unit"]), entry["start_key"], entry["end"])
+        previous = prior_values.get(key)
+        if previous and entry["accn"] != previous[1] and entry["value"] != previous[0]:
+            entry["changed_from"] = previous[0]
+        prior_values[key] = (entry["value"], entry["accn"])
     return pd.DataFrame(entries).loc[:, columns]
 
 
@@ -702,7 +738,7 @@ def filing_overview(
     wanted_items = set(_filing_items(items)) if items else None
     for row in observations.itertuples(index=False):
         metadata = json.loads(row.value_text)
-        filing_form = str(row.field)
+        filing_form, _, accession = str(row.field).partition(":")
         filing_items = metadata.get("items", [])
         if form and filing_form != form:
             continue
@@ -713,10 +749,11 @@ def filing_overview(
                 "date": metadata.get("filing_date"),
                 "available_time": pd.Timestamp(row.available_time).tz_localize("UTC"),
                 "form": filing_form,
+                "accession": accession or metadata.get("accession"),
                 "items": ",".join(filing_items),
             }
         )
-    return pd.DataFrame(rows, columns=["date", "available_time", "form", "items"])
+    return pd.DataFrame(rows, columns=["date", "available_time", "form", "accession", "items"])
 
 
 __all__ = [

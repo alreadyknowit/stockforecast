@@ -6,6 +6,23 @@ Install for development with `pip install -e ".[dev]"`. Run `python -m stockfore
 
 See [AGENTS.md](AGENTS.md) for project rules.
 
+Observation idempotency uses `observation_id`, a SHA-256 identity of
+`(scope, dataset, key, field, event_time, available_time)`, as the table primary
+key. The primary key is a hash of the natural-key columns and a UNIQUE index
+also enforces uniqueness on those six columns. Repeated identical
+rows are skipped; different values for an existing key are logged as conflicts
+and never replace stored values. EDGAR fact fields append unit and duration
+(`taxonomy:tag|unit|duration`); filing fields append accession (`form:accession`).
+Use `stockforecast store purge-observations --dataset ... --yes` only for an
+explicit schema-fix migration.
+
+Audit notes: `price_daily` has one close/bar per symbol and event date; FRED daily
+series use a unique date, vintage series use date plus release availability, and
+`fred_meta` uses per-fetch availability. These keys are distinct by design.
+SPF forecast rows use their true deadline and publication time; multiple forecasts
+sharing those timestamps still require distinct field identifiers if the provider
+returns them, so verify this against fixtures before expanding SPF coverage.
+
 SPF forecasts are stored with `event_time` set to the survey's true deadline
 (the information cutoff) and `available_time` set to 23:59:59 UTC on the
 Philadelphia Fed news release date. SEP series use the FRED observation year as

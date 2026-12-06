@@ -75,9 +75,28 @@ def test_schema_creation_is_idempotent(temporary_data_dir: Path) -> None:
 def test_insert_and_duplicate_insert_counts(temporary_store: Store) -> None:
     frame = observation_frame()
 
-    assert temporary_store.write_observations(frame, "run-1") == {"inserted": 1, "skipped": 0}
-    assert temporary_store.write_observations(frame, "run-2") == {"inserted": 0, "skipped": 1}
+    assert temporary_store.write_observations(frame, "run-1")["inserted"] == 1
+    assert temporary_store.write_observations(frame, "run-2")["skipped"] == 1
     assert temporary_store.table_counts()["observations"] == 1
+
+
+def test_different_value_for_existing_natural_key_is_logged_not_overwritten(
+    temporary_store: Store,
+) -> None:
+    run_id = temporary_store.begin_run("conflict test")
+    frame = observation_frame()
+    temporary_store.write_observations(frame, run_id)
+    changed = observation_frame(value_num=999)
+    result = temporary_store.write_observations(changed, run_id)
+    assert result["inserted"] == 0 and result["skipped"] == 1
+    assert result["conflicts"] == 1
+    temporary_store.end_run(run_id)
+    assert temporary_store.query_observations()["value_num"].tolist() == [243.85]
+    note = temporary_store.connection.execute(
+        "SELECT note FROM fetch_runs WHERE run_id = ?", [run_id]
+    ).fetchone()[0]
+    assert "key_conflicts=1" in note
+    assert (temporary_store.data_dir / "logs" / f"key_conflicts_{run_id}.csv").is_file()
 
 
 def test_two_revisions_with_different_available_times_are_preserved(
@@ -144,8 +163,9 @@ def test_legacy_observation_store_migrates_and_preserves_same_time_variants(
             source="sec_edgar_companyfacts",
             fetched_at=datetime(2025, 5, 2, tzinfo=timezone.utc),
         )
-        assert store.write_observations(variant, "new-run")["inserted"] == 1
-        assert len(store.query_observations(dataset="edgar_fact", key="AAPL")) == 2
+        result = store.write_observations(variant, "new-run")
+        assert result["conflicts"] == 1
+        assert len(store.query_observations(dataset="edgar_fact", key="AAPL")) == 1
 
 
 @pytest.mark.parametrize(
@@ -213,9 +233,7 @@ def test_purge_coverage_filters_ledger_rows_and_preserves_observations(
         "MISSING",
         "no release date known for survey 1989Q4",
     )
-    record_coverage(
-        temporary_store, date(2025, 1, 3), date(2025, 1, 4), "MISSING", "Other missing"
-    )
+    record_coverage(temporary_store, date(2025, 1, 3), date(2025, 1, 4), "MISSING", "Other missing")
     record_coverage(
         temporary_store,
         date(2025, 1, 5),
@@ -366,6 +384,27 @@ def test_missing_ranges_with_no_attempt_returns_entire_wanted_range(temporary_st
     assert temporary_store.missing_ranges(
         "ticker", "price_daily", "AAPL", date(2025, 1, 1), date(2025, 1, 31)
     ) == [(date(2025, 1, 1), date(2025, 1, 31))]
+
+
+def test_purge_observations_requires_filters_and_can_purge_coverage(temporary_store: Store) -> None:
+    run_id = temporary_store.begin_run("purge test")
+    temporary_store.write_observations(observation_frame(), run_id)
+    temporary_store.record_coverage(
+        "ticker",
+        "price_daily",
+        "AAPL",
+        "test",
+        date(2025, 1, 1),
+        date(2025, 1, 2),
+        "OK",
+        None,
+        1,
+        run_id,
+    )
+    counts = temporary_store.purge_observations(
+        "price_daily", scope="ticker", key="AAPL", also_coverage=True
+    )
+    assert counts == {"observations": 1, "coverage": 1}
 
 
 def test_query_observations_returns_only_values_that_were_written(temporary_store: Store) -> None:

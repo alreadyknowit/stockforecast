@@ -1,6 +1,12 @@
+from datetime import date
+from pathlib import Path
+from types import SimpleNamespace
+
 from typer.testing import CliRunner
 
+from stockforecast import cli
 from stockforecast.cli import app
+from stockforecast.store import Store
 
 runner = CliRunner()
 
@@ -35,3 +41,35 @@ def test_window_command() -> None:
     assert "2023-10-20" in result.stdout
     assert "2026-12-04" in result.stdout
     assert "2026-09-11" in result.stdout
+
+
+def test_purge_observations_requires_yes() -> None:
+    result = runner.invoke(app, ["store", "purge-observations", "--dataset", "edgar_fact"])
+    assert result.exit_code != 0
+    assert "pass --yes" in result.output
+
+
+def test_coverage_report_distinguishes_empty_ledger_from_no_matches(
+    monkeypatch, tmp_path: Path
+) -> None:
+    data_dir = tmp_path / "data"
+    with Store(data_dir) as store:
+        run_id = store.begin_run("coverage fixture")
+        store.record_coverage(
+            "ticker",
+            "edgar_fact",
+            "AAPL",
+            "test",
+            date(2025, 1, 1),
+            date(2025, 1, 2),
+            "OK",
+            None,
+            1,
+            run_id,
+        )
+    monkeypatch.setattr(
+        cli, "load_settings", lambda: SimpleNamespace(settings=SimpleNamespace(data_dir=data_dir))
+    )
+    result = runner.invoke(app, ["report", "coverage", "--dataset", "missing_dataset"])
+    assert result.exit_code == 0
+    assert result.stdout.strip() == "No coverage records match these filters."

@@ -19,6 +19,7 @@ from stockforecast.ingest.edgar import (
     EdgarRequestError,
     RateLimiter,
     _fact_observations,
+    _filing_observations,
     fact_overview,
     fact_timeline,
     fetch_edgar,
@@ -93,6 +94,76 @@ def _fetch(
     )
 
 
+def test_duration_facts_and_same_time_form4_filings_have_distinct_keys(
+    temporary_store: Store,
+) -> None:
+    """Regression fixtures reproduce same-tag/end/accession and Form 4 collisions."""
+    facts = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-03-31",
+                                "val": 30,
+                                "accn": "same-accession",
+                                "filed": "2025-05-01",
+                                "form": "10-Q",
+                            },
+                            {
+                                "start": "2024-10-01",
+                                "end": "2025-03-31",
+                                "val": 90,
+                                "accn": "same-accession",
+                                "filed": "2025-05-01",
+                                "form": "10-Q",
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    fact_rows, _ = _fact_observations(
+        facts, "AAPL", ["us-gaap:Revenues"], {}, datetime(2025, 6, 1, tzinfo=timezone.utc)
+    )
+    filing_rows = _filing_observations(
+        [
+            {
+                "form": "4",
+                "accession": "accn-1",
+                "filing_date": "2025-05-01",
+                "event_time": "2025-04-30",
+                "available_time": datetime(2025, 5, 1, tzinfo=timezone.utc),
+                "items": [],
+                "primary_document": "one.xml",
+            },
+            {
+                "form": "4",
+                "accession": "accn-2",
+                "filing_date": "2025-05-01",
+                "event_time": "2025-04-30",
+                "available_time": datetime(2025, 5, 1, tzinfo=timezone.utc),
+                "items": [],
+                "primary_document": "two.xml",
+            },
+        ],
+        "AAPL",
+        datetime(2025, 6, 1, tzinfo=timezone.utc),
+    )
+    assert {row["field"] for row in fact_rows} == {
+        "us-gaap:Revenues|USD|P3M",
+        "us-gaap:Revenues|USD|P6M",
+    }
+    run_id = temporary_store.begin_run("duration collision")
+    temporary_store.write_observations(pd.DataFrame(fact_rows), run_id)
+    timeline = fact_timeline(temporary_store, "AAPL", "us-gaap:Revenues")
+    assert timeline["changed_from"].tolist() == ["", ""]
+    assert {row["field"] for row in filing_rows} == {"4:accn-1", "4:accn-2"}
+
+
 def test_facts_use_configured_field_period_and_accession_acceptance_time(
     temporary_store: Store, tmp_path: Path
 ) -> None:
@@ -101,7 +172,10 @@ def test_facts_use_configured_field_period_and_accession_acceptance_time(
 
     facts = temporary_store.query_observations(dataset=FACT_DATASET, key="AAPL")
     assert summary.facts_written == 2
-    assert facts["field"].tolist() == ["us-gaap:Revenues", "us-gaap:Revenues"]
+    assert facts["field"].tolist() == [
+        "us-gaap:Revenues|USD|P12M",
+        "us-gaap:Revenues|USD|P12M",
+    ]
     assert facts["event_time"].tolist() == [
         pd.Timestamp("2024-12-31"),
         pd.Timestamp("2024-12-31"),
@@ -134,7 +208,7 @@ def test_restated_values_and_distinct_accessions_are_preserved(
         "0000000000-25-000001",
         "0000000000-25-000002",
     ]
-    assert timeline["restated"].tolist() == ["", "YES"]
+    assert timeline["changed_from"].tolist() == ["", 100000]
     assert fact_overview(temporary_store, "AAPL").loc[0, "fact_count"] == 2
 
 
@@ -158,6 +232,37 @@ def test_filing_command_view_filters_by_form_and_item(
     result = filing_overview(temporary_store, "AAPL", form="8-K", items="2.02")
     assert len(result) == 1
     assert result.loc[0, "items"] == "2.02,9.01"
+
+
+def test_same_time_form4_filings_are_both_stored(temporary_store: Store) -> None:
+    rows = _filing_observations(
+        [
+            {
+                "form": "4",
+                "accession": "a1",
+                "filing_date": "2025-05-01",
+                "event_time": "2025-04-30",
+                "available_time": datetime(2025, 5, 1, tzinfo=timezone.utc),
+                "items": [],
+                "primary_document": "one.xml",
+            },
+            {
+                "form": "4",
+                "accession": "a2",
+                "filing_date": "2025-05-01",
+                "event_time": "2025-04-30",
+                "available_time": datetime(2025, 5, 1, tzinfo=timezone.utc),
+                "items": [],
+                "primary_document": "two.xml",
+            },
+        ],
+        "AAPL",
+        datetime(2025, 5, 2, tzinfo=timezone.utc),
+    )
+    run_id = temporary_store.begin_run("test")
+    temporary_store.write_observations(pd.DataFrame(rows), run_id)
+    result = filing_overview(temporary_store, "AAPL", form="4")
+    assert result["accession"].tolist() == ["a1", "a2"]
 
 
 def test_fact_acceptance_falls_back_to_filed_date_end_of_day() -> None:
@@ -208,10 +313,9 @@ def test_facts_keep_every_unit_even_when_key_and_available_time_match(
     ]
     _fetch(temporary_store, tmp_path / "data", FixtureEdgarClient(facts=facts))
 
-    observations = temporary_store.query_observations(
-        dataset=FACT_DATASET, key="AAPL", field="us-gaap:Revenues"
-    )
+    observations = temporary_store.query_observations(dataset=FACT_DATASET, key="AAPL")
     assert len(observations) == 3
+    assert all(value.startswith("us-gaap:Revenues|") for value in observations["field"])
     assert {json.loads(value)["unit"] for value in observations["value_text"]} == {
         "USD",
         "shares",

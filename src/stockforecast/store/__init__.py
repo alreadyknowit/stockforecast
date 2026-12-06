@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import math
@@ -132,6 +133,7 @@ class Store:
         if not read_only:
             self.data_dir.mkdir(parents=True, exist_ok=True)
         self._connection = duckdb.connect(str(self.db_path), read_only=read_only)
+        self.key_conflicts: dict[str, list[dict[str, Any]]] = {}
         if not read_only:
             self.initialize()
 
@@ -162,6 +164,10 @@ class Store:
         }
         if "observation_id" not in columns:
             self._migrate_observations()
+        self.connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS observations_natural_key "
+            "ON observations (scope, dataset, key, field, event_time, available_time)"
+        )
 
     def _migrate_observations(self) -> None:
         """Move legacy rows to a content key that can preserve unit variants."""
@@ -229,10 +235,31 @@ class Store:
         if exists is None:
             raise ValueError(f"Unknown run_id: {run_id}")
         finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        conflicts = self.key_conflicts.get(run_id, [])
+        if conflicts:
+            conflict_path = self._write_conflicts(run_id, conflicts)
+            warning = (
+                f"WARNING: {len(conflicts)} rows skipped because the key exists "
+                "with a different value "
+                f"(see {conflict_path})"
+            )
+            print(warning)
+            note = f"{note + '; ' if note else ''}key_conflicts={len(conflicts)}; {warning}"
+        else:
+            note = f"{note + '; ' if note else ''}key_conflicts=0"
         self.connection.execute(
             "UPDATE fetch_runs SET finished_at = ?, note = ? WHERE run_id = ?",
             [finished_at, note, run_id],
         )
+
+    def _write_conflicts(self, run_id: str, rows: list[dict[str, Any]]) -> Path:
+        path = self.data_dir / "logs" / f"key_conflicts_{run_id}.csv"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return path
 
     def write_observations(self, df: pd.DataFrame, run_id: str) -> dict[str, int]:
         """Validate and append observations, skipping existing primary keys."""
@@ -311,11 +338,24 @@ class Store:
                 normalized_fetched_at,
                 run_id,
             )
-            prepared.append((self._observation_id(values[:9]), *values))
+            prepared.append((self._observation_id(values[:6]), *values))
 
         if not prepared:
             return {"inserted": 0, "skipped": 0}
 
+        conflicts: list[dict[str, Any]] = []
+        for prepared_row in prepared:
+            observation_id, *values = prepared_row
+            existing = self.connection.execute(
+                """SELECT value_num, value_text FROM observations
+                   WHERE scope = ? AND dataset = ? AND key = ? AND field = ?
+                     AND event_time = ? AND available_time = ?""",
+                values[:6],
+            ).fetchone()
+            if existing is not None and (existing[0] != values[6] or existing[1] != values[7]):
+                conflicts.append(dict(zip(("observation_id", *OBSERVATION_COLUMNS), prepared_row)))
+        if conflicts:
+            self.key_conflicts.setdefault(run_id, []).extend(conflicts)
         before_count = self.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
         self.connection.executemany(
             """
@@ -323,13 +363,49 @@ class Store:
                 observation_id, scope, dataset, key, field, event_time, available_time,
                 value_num, value_text, source, fetched_at, run_id
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (observation_id) DO NOTHING
+            ON CONFLICT DO NOTHING
             """,
             prepared,
         )
         after_count = self.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
         inserted = after_count - before_count
-        return {"inserted": inserted, "skipped": len(prepared) - inserted}
+        return {
+            "inserted": inserted,
+            "skipped": len(prepared) - inserted,
+            "conflicts": len(conflicts),
+        }
+
+    def purge_observations(
+        self,
+        dataset: str,
+        scope: str | None = None,
+        key: str | None = None,
+        also_coverage: bool = False,
+    ) -> dict[str, int]:
+        filters = ["dataset = ?"]
+        params: list[Any] = [dataset]
+        if scope:
+            filters.append("scope = ?")
+            params.append(scope)
+        if key:
+            filters.append("key = ?")
+            params.append(key)
+        where = " AND ".join(filters)
+        obs = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM observations WHERE {where}", params
+            ).fetchone()[0]
+        )
+        self.connection.execute(f"DELETE FROM observations WHERE {where}", params)
+        cov = 0
+        if also_coverage:
+            cov = int(
+                self.connection.execute(
+                    f"SELECT COUNT(*) FROM coverage WHERE {where}", params
+                ).fetchone()[0]
+            )
+            self.connection.execute(f"DELETE FROM coverage WHERE {where}", params)
+        return {"observations": obs, "coverage": cov}
 
     def record_coverage(
         self,
@@ -420,9 +496,7 @@ class Store:
             ).fetchone()[0]
         )
         if count:
-            self.connection.execute(
-                f"DELETE FROM coverage WHERE {where_clause}", parameters
-            )
+            self.connection.execute(f"DELETE FROM coverage WHERE {where_clause}", parameters)
         return count
 
     def missing_ranges(
