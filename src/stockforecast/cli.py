@@ -1,16 +1,22 @@
 """Command line interface for stockforecast."""
 
 from datetime import date
+from pathlib import Path
 
 import typer
 
 from stockforecast import __version__
 from stockforecast.calendar_utils import gradeable_until, weekly_grid
 from stockforecast.settings import load_settings
+from stockforecast.store import Store
 
 app = typer.Typer(help="Tools for the stockforecast project.", no_args_is_help=True)
 config_app = typer.Typer(help="Inspect project configuration.", no_args_is_help=True)
+store_app = typer.Typer(help="Initialize and inspect the local DuckDB store.", no_args_is_help=True)
+report_app = typer.Typer(help="Print stored-data reports.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
+app.add_typer(store_app, name="store")
+app.add_typer(report_app, name="report")
 
 
 @app.command()
@@ -66,3 +72,52 @@ def window(
     label_width = max(len(label) for label, _ in rows)
     for label, value in rows:
         typer.echo(f"{label:<{label_width}}  {value if value is not None else 'N/A'}")
+
+
+@store_app.command("init")
+def store_init() -> None:
+    """Create the configured DuckDB file and schema."""
+    data_dir = load_settings().settings.data_dir
+    with Store(data_dir) as store:
+        typer.echo(f"Initialized store: {store.db_path}")
+
+
+@store_app.command("info")
+def store_info() -> None:
+    """Print the store file path, size, and table counts."""
+    data_dir = load_settings().settings.data_dir
+    with Store(data_dir) as store:
+        typer.echo(f"Store file: {store.db_path}")
+        typer.echo(f"Size: {store.db_path.stat().st_size} bytes")
+        for table, count in store.table_counts().items():
+            typer.echo(f"{table}: {count}")
+        typer.echo(f"Distinct (scope, dataset, key): {store.distinct_observation_keys()}")
+
+
+@report_app.command("coverage")
+def report_coverage(
+    scope: str | None = typer.Option(None, "--scope", help="Filter by scope."),
+    dataset: str | None = typer.Option(None, "--dataset", help="Filter by dataset."),
+    key: str | None = typer.Option(None, "--key", help="Filter by key."),
+    status: str | None = typer.Option(None, "--status", help="Filter by OK, MISSING, or ERROR."),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Also write the report to this CSV."),
+) -> None:
+    """Print merged coverage-ledger ranges."""
+    normalized_status = status.upper() if status is not None else None
+    if normalized_status is not None and normalized_status not in {"OK", "MISSING", "ERROR"}:
+        raise typer.BadParameter("status must be OK, MISSING, or ERROR", param_hint="--status")
+
+    data_dir = load_settings().settings.data_dir
+    with Store(data_dir) as store:
+        report = store.coverage_report(
+            scope=scope,
+            dataset=dataset,
+            key=key,
+            status=normalized_status,
+        )
+        if csv_path is not None:
+            report.to_csv(csv_path, index=False)
+        if report.empty:
+            typer.echo("No coverage records yet.")
+            return
+        typer.echo(report.to_string(index=False))

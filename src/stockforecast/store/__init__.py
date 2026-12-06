@@ -1,1 +1,511 @@
-"""Future persistence and stored-data access layer."""
+"""DuckDB persistence and coverage-ledger access."""
+
+from __future__ import annotations
+
+import math
+import uuid
+from collections.abc import Iterable
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pandas as pd
+
+SCOPES = {"global", "sector", "ticker"}
+STATUSES = {"OK", "MISSING", "ERROR"}
+OBSERVATION_COLUMNS = (
+    "scope",
+    "dataset",
+    "key",
+    "field",
+    "event_time",
+    "available_time",
+    "value_num",
+    "value_text",
+    "source",
+    "fetched_at",
+)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS observations (
+    scope VARCHAR NOT NULL,
+    dataset VARCHAR NOT NULL,
+    key VARCHAR NOT NULL,
+    field VARCHAR NOT NULL,
+    event_time DATE NOT NULL,
+    available_time TIMESTAMP NOT NULL,
+    value_num DOUBLE,
+    value_text VARCHAR,
+    source VARCHAR NOT NULL,
+    fetched_at TIMESTAMP NOT NULL,
+    run_id VARCHAR NOT NULL,
+    PRIMARY KEY (scope, dataset, key, field, event_time, available_time)
+);
+
+CREATE TABLE IF NOT EXISTS coverage (
+    scope VARCHAR NOT NULL,
+    dataset VARCHAR NOT NULL,
+    key VARCHAR NOT NULL,
+    source VARCHAR NOT NULL,
+    range_start DATE NOT NULL,
+    range_end DATE NOT NULL,
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'MISSING', 'ERROR')),
+    reason VARCHAR,
+    row_count BIGINT NOT NULL,
+    fetched_at TIMESTAMP NOT NULL,
+    run_id VARCHAR NOT NULL,
+    CHECK (range_start <= range_end)
+);
+
+CREATE TABLE IF NOT EXISTS fetch_runs (
+    run_id VARCHAR PRIMARY KEY,
+    command VARCHAR NOT NULL,
+    started_at TIMESTAMP NOT NULL,
+    finished_at TIMESTAMP,
+    note VARCHAR
+);
+"""
+
+
+def _is_null(value: Any) -> bool:
+    """Return whether a scalar value is null, including pandas null scalars."""
+    if value is None or value is pd.NA or value is pd.NaT:
+        return True
+    result = pd.isna(value)
+    try:
+        return bool(result)
+    except (TypeError, ValueError):
+        return False
+
+
+def _as_date(value: Any, label: str) -> date:
+    if _is_null(value):
+        raise ValueError(f"{label} must not be null")
+    try:
+        return pd.Timestamp(value).date()
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{label} must be a valid date") from error
+
+
+def _as_utc_naive(value: Any, label: str) -> datetime:
+    if _is_null(value):
+        raise ValueError(f"{label} must not be null")
+    try:
+        timestamp = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise ValueError(f"{label} must be a valid timestamp") from error
+    if timestamp is pd.NaT:
+        raise ValueError(f"{label} must not be null")
+    if timestamp.tzinfo is not None:
+        timestamp = timestamp.tz_convert("UTC").tz_localize(None)
+    return timestamp.to_pydatetime()
+
+
+def _merge_ranges(ranges: Iterable[tuple[date, date]]) -> list[tuple[date, date]]:
+    """Merge overlapping or adjacent inclusive date ranges."""
+    ordered = sorted(ranges)
+    if not ordered:
+        return []
+    merged: list[tuple[date, date]] = []
+    current_start, current_end = ordered[0]
+    for start, end in ordered[1:]:
+        if start <= current_end + timedelta(days=1):
+            current_end = max(current_end, end)
+        else:
+            merged.append((current_start, current_end))
+            current_start, current_end = start, end
+    merged.append((current_start, current_end))
+    return merged
+
+
+class Store:
+    """A single-file DuckDB store with an append-only observation history."""
+
+    def __init__(self, data_dir: Path | str):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "store.duckdb"
+        self._connection = duckdb.connect(str(self.db_path))
+        self.initialize()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying database connection."""
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+
+    @property
+    def connection(self) -> duckdb.DuckDBPyConnection:
+        if self._connection is None:
+            raise RuntimeError("Store is closed")
+        return self._connection
+
+    def initialize(self) -> None:
+        """Create all tables and constraints, safely on repeated calls."""
+        self.connection.execute(_SCHEMA)
+
+    def begin_run(self, command: str) -> str:
+        """Record a new fetch or storage command and return its run identifier."""
+        if not command.strip():
+            raise ValueError("command must not be empty")
+        run_id = str(uuid.uuid4())
+        started_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.connection.execute(
+            "INSERT INTO fetch_runs (run_id, command, started_at) VALUES (?, ?, ?)",
+            [run_id, command, started_at],
+        )
+        return run_id
+
+    def end_run(self, run_id: str, note: str | None = None) -> None:
+        """Mark a recorded run as finished."""
+        exists = self.connection.execute(
+            "SELECT 1 FROM fetch_runs WHERE run_id = ?", [run_id]
+        ).fetchone()
+        if exists is None:
+            raise ValueError(f"Unknown run_id: {run_id}")
+        finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.connection.execute(
+            "UPDATE fetch_runs SET finished_at = ?, note = ? WHERE run_id = ?",
+            [finished_at, note, run_id],
+        )
+
+    def write_observations(self, df: pd.DataFrame, run_id: str) -> dict[str, int]:
+        """Validate and append observations, skipping existing primary keys."""
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("df must be a pandas DataFrame")
+        missing_columns = [column for column in OBSERVATION_COLUMNS if column not in df.columns]
+        if missing_columns:
+            raise ValueError(f"Missing observation columns: {', '.join(missing_columns)}")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must not be empty")
+
+        prepared: list[tuple[Any, ...]] = []
+        selected = df.loc[:, list(OBSERVATION_COLUMNS)]
+        for row_number, row in enumerate(selected.itertuples(index=False, name=None), 1):
+            (
+                scope,
+                dataset,
+                key,
+                field,
+                event_time,
+                available_time,
+                value_num,
+                value_text,
+                source,
+                fetched_at,
+            ) = row
+            prefix = f"row {row_number}: "
+
+            if scope not in SCOPES:
+                raise ValueError(
+                    f"{prefix}unknown scope {scope!r}; expected global, sector, or ticker"
+                )
+            for label, value in (("dataset", dataset), ("key", key), ("field", field)):
+                if _is_null(value) or not str(value).strip():
+                    raise ValueError(f"{prefix}{label} must not be empty or null")
+            if _is_null(source) or not str(source).strip():
+                raise ValueError(f"{prefix}source must not be empty or null")
+            value_num_is_null = _is_null(value_num)
+            if value_num_is_null:
+                try:
+                    null_numeric_value = float(value_num)
+                except (TypeError, ValueError, OverflowError):
+                    null_numeric_value = None
+                if null_numeric_value is not None and not math.isfinite(null_numeric_value):
+                    raise ValueError(
+                        f"{prefix}value_num must be finite; NaN and infinity are not allowed"
+                    )
+            if value_num_is_null and _is_null(value_text):
+                raise ValueError(f"{prefix}value_num and value_text cannot both be null")
+
+            normalized_value_num: float | None = None
+            if not value_num_is_null:
+                try:
+                    normalized_value_num = float(value_num)
+                except (TypeError, ValueError, OverflowError) as error:
+                    raise ValueError(f"{prefix}value_num must be a finite number") from error
+                if not math.isfinite(normalized_value_num):
+                    raise ValueError(
+                        f"{prefix}value_num must be finite; NaN and infinity are not allowed"
+                    )
+
+            normalized_event_time = _as_date(event_time, f"{prefix}event_time")
+            normalized_available_time = _as_utc_naive(available_time, f"{prefix}available_time")
+            normalized_fetched_at = _as_utc_naive(fetched_at, f"{prefix}fetched_at")
+            if normalized_available_time > normalized_fetched_at:
+                raise ValueError(f"{prefix}available_time cannot be later than fetched_at")
+
+            prepared.append(
+                (
+                    str(scope),
+                    str(dataset),
+                    str(key),
+                    str(field),
+                    normalized_event_time,
+                    normalized_available_time,
+                    normalized_value_num,
+                    None if _is_null(value_text) else str(value_text),
+                    str(source),
+                    normalized_fetched_at,
+                    run_id,
+                )
+            )
+
+        if not prepared:
+            return {"inserted": 0, "skipped": 0}
+
+        before_count = self.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+        self.connection.executemany(
+            """
+            INSERT INTO observations (
+                scope, dataset, key, field, event_time, available_time,
+                value_num, value_text, source, fetched_at, run_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (scope, dataset, key, field, event_time, available_time) DO NOTHING
+            """,
+            prepared,
+        )
+        after_count = self.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0]
+        inserted = after_count - before_count
+        return {"inserted": inserted, "skipped": len(prepared) - inserted}
+
+    def record_coverage(
+        self,
+        scope: str,
+        dataset: str,
+        key: str,
+        source: str,
+        range_start: date,
+        range_end: date,
+        status: str,
+        reason: str | None,
+        row_count: int,
+        run_id: str,
+    ) -> None:
+        """Append one inclusive coverage-ledger entry."""
+        if scope not in SCOPES:
+            raise ValueError(f"unknown scope {scope!r}; expected global, sector, or ticker")
+        for label, value in (("dataset", dataset), ("key", key), ("source", source)):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{label} must not be empty")
+        normalized_status = status.upper() if isinstance(status, str) else ""
+        if normalized_status not in STATUSES:
+            raise ValueError(f"status must be one of {', '.join(sorted(STATUSES))}")
+        if normalized_status in {"MISSING", "ERROR"} and (
+            not isinstance(reason, str) or not reason.strip()
+        ):
+            raise ValueError(f"reason is required when status is {normalized_status}")
+        start = _as_date(range_start, "range_start")
+        end = _as_date(range_end, "range_end")
+        if start > end:
+            raise ValueError("range_start must be on or before range_end")
+        if isinstance(row_count, bool) or not isinstance(row_count, int) or row_count < 0:
+            raise ValueError("row_count must be a non-negative integer")
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("run_id must not be empty")
+
+        fetched_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        self.connection.execute(
+            """
+            INSERT INTO coverage (
+                scope, dataset, key, source, range_start, range_end,
+                status, reason, row_count, fetched_at, run_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                scope,
+                dataset,
+                key,
+                source,
+                start,
+                end,
+                normalized_status,
+                reason,
+                row_count,
+                fetched_at,
+                run_id,
+            ],
+        )
+
+    def missing_ranges(
+        self,
+        scope: str,
+        dataset: str,
+        key: str,
+        wanted_start: date,
+        wanted_end: date,
+        retry_missing: bool = False,
+    ) -> list[tuple[date, date]]:
+        """Return inclusive ranges that have not been satisfied by coverage."""
+        wanted_start = _as_date(wanted_start, "wanted_start")
+        wanted_end = _as_date(wanted_end, "wanted_end")
+        if wanted_start > wanted_end:
+            raise ValueError("wanted_start must be on or before wanted_end")
+        rows = self.connection.execute(
+            """
+            SELECT range_start, range_end, status
+            FROM coverage
+            WHERE scope = ? AND dataset = ? AND key = ?
+              AND range_start <= ? AND range_end >= ?
+            """,
+            [scope, dataset, key, wanted_end, wanted_start],
+        ).fetchall()
+
+        boundaries = {wanted_start, wanted_end + timedelta(days=1)}
+        clipped: list[tuple[date, date, str]] = []
+        for start, end, status in rows:
+            clipped_start = max(start, wanted_start)
+            clipped_end = min(end, wanted_end)
+            clipped.append((clipped_start, clipped_end, status))
+            boundaries.add(clipped_start)
+            boundaries.add(clipped_end + timedelta(days=1))
+
+        ordered_boundaries = sorted(boundaries)
+        missing: list[tuple[date, date]] = []
+        for start, next_start in zip(ordered_boundaries, ordered_boundaries[1:]):
+            end = next_start - timedelta(days=1)
+            active_statuses = {
+                status for covered_start, covered_end, status in clipped
+                if covered_start <= start and covered_end >= end
+            }
+            has_ok = "OK" in active_statuses
+            needs_fetch = not has_ok and (
+                not active_statuses
+                or "ERROR" in active_statuses
+                or (retry_missing and "MISSING" in active_statuses)
+            )
+            if needs_fetch:
+                missing.append((start, end))
+        return _merge_ranges(missing)
+
+    def query_observations(
+        self,
+        scope: str | None = None,
+        dataset: str | None = None,
+        key: str | None = None,
+        field: str | None = None,
+        event_from: date | None = None,
+        event_to: date | None = None,
+    ) -> pd.DataFrame:
+        """Read raw written observations without point-in-time filtering or filling."""
+        filters: list[str] = []
+        parameters: list[Any] = []
+        optional_filters = (
+            ("scope", scope),
+            ("dataset", dataset),
+            ("key", key),
+            ("field", field),
+        )
+        for column, value in optional_filters:
+            if value is not None:
+                filters.append(f"{column} = ?")
+                parameters.append(value)
+        if event_from is not None:
+            filters.append("event_time >= ?")
+            parameters.append(_as_date(event_from, "event_from"))
+        if event_to is not None:
+            filters.append("event_time <= ?")
+            parameters.append(_as_date(event_to, "event_to"))
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        return self.connection.execute(
+            "SELECT * FROM observations" + where + " ORDER BY event_time, available_time",
+            parameters,
+        ).fetchdf()
+
+    def coverage_report(
+        self,
+        scope: str | None = None,
+        dataset: str | None = None,
+        key: str | None = None,
+        status: str | None = None,
+    ) -> pd.DataFrame:
+        """Return coverage intervals merged by identity and status."""
+        filters: list[str] = []
+        parameters: list[Any] = []
+        for column, value in (("scope", scope), ("dataset", dataset), ("key", key)):
+            if value is not None:
+                filters.append(f"{column} = ?")
+                parameters.append(value)
+        if status is not None:
+            normalized_status = status.upper()
+            if normalized_status not in STATUSES:
+                raise ValueError(f"status must be one of {', '.join(sorted(STATUSES))}")
+            filters.append("status = ?")
+            parameters.append(normalized_status)
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        raw = self.connection.execute(
+            """
+            SELECT scope, dataset, key, status, range_start, range_end, source,
+                   reason, row_count
+            FROM coverage
+            """ + where + " ORDER BY scope, dataset, key, status, range_start, range_end",
+            parameters,
+        ).fetchall()
+        grouped: dict[tuple[str, str, str, str], list[tuple[Any, ...]]] = {}
+        for row in raw:
+            grouped.setdefault((row[0], row[1], row[2], row[3]), []).append(row)
+
+        report_rows: list[dict[str, Any]] = []
+        for identity, group_rows in grouped.items():
+            ordered_rows = sorted(group_rows, key=lambda row: (row[4], row[5]))
+            clusters: list[list[tuple[Any, ...]]] = []
+            for row in ordered_rows:
+                latest_cluster_end = max(item[5] for item in clusters[-1]) if clusters else None
+                if latest_cluster_end is None or row[4] > latest_cluster_end + timedelta(days=1):
+                    clusters.append([row])
+                else:
+                    clusters[-1].append(row)
+            for cluster in clusters:
+                start = min(row[4] for row in cluster)
+                end = max(row[5] for row in cluster)
+                sources = "; ".join(sorted({row[6] for row in cluster}))
+                reasons = "; ".join(sorted({row[7] for row in cluster if row[7]})) or None
+                row_count = sum(row[8] for row in cluster)
+                report_rows.append(
+                    {
+                        "scope": identity[0],
+                        "dataset": identity[1],
+                        "key": identity[2],
+                        "status": identity[3],
+                        "range_start": start,
+                        "range_end": end,
+                        "source": sources,
+                        "reasons": reasons,
+                        "row_count": row_count,
+                    }
+                )
+        columns = [
+            "scope",
+            "dataset",
+            "key",
+            "status",
+            "range_start",
+            "range_end",
+            "source",
+            "reasons",
+            "row_count",
+        ]
+        return pd.DataFrame(report_rows, columns=columns)
+
+    def table_counts(self) -> dict[str, int]:
+        """Return row counts for the three store tables."""
+        return {
+            table: self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table in ("observations", "coverage", "fetch_runs")
+        }
+
+    def distinct_observation_keys(self) -> int:
+        """Return the distinct (scope, dataset, key) tuples in observations."""
+        return self.connection.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT scope, dataset, key FROM observations)"
+        ).fetchone()[0]
+
+
+__all__ = ["Store"]
