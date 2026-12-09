@@ -1,5 +1,6 @@
 """Future point-in-time and as-of data lookup layer."""
 
+from stockforecast.asof.features import latest_available_time, stored_feature_values
 from stockforecast.asof.ledger import LedgerView
 from stockforecast.asof.news import (
     NewsSentimentLookup,
@@ -23,9 +24,11 @@ __all__ = [
     "NewsSentimentLookup",
     "Segment",
     "SentimentScore",
+    "latest_available_time",
     "latest_known",
     "ledger_status",
     "news_items",
     "news_items_to_score",
+    "stored_feature_values",
     "visible_observations",
 ]

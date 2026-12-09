@@ -1,0 +1,94 @@
+"""Load configs/model.yaml: missing-data tier thresholds and feature module groups."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from stockforecast.features.types import XS_MODULE, FeatureSpec
+from stockforecast.settings import DEFAULT_CONFIG_DIR
+
+
+class TierThresholds(BaseModel):
+    """Inclusive upper bounds of a feature's missing share for each tier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    core_max_missing: float = Field(default=0.10, ge=0, le=1)
+    flagged_max_missing: float = Field(default=0.40, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> TierThresholds:
+        if self.core_max_missing > self.flagged_max_missing:
+            raise ValueError("core_max_missing must not exceed flagged_max_missing")
+        return self
+
+
+class ModelConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tiers: TierThresholds
+    module_groups: dict[str, list[str]]
+
+
+def load_model_config(config_dir: Path | str | None = None) -> ModelConfig:
+    directory = Path(config_dir) if config_dir is not None else DEFAULT_CONFIG_DIR
+    path = directory / "model.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return ModelConfig.model_validate(data)
+
+
+def validate_module_groups(
+    groups: dict[str, list[str]], registry: dict[str, FeatureSpec]
+) -> dict[str, str]:
+    """Check every registry module is in exactly one group; return module -> group.
+
+    The cross-sectional module (xs) is not grouped itself: its features follow
+    the group of their base feature (see ``feature_groups``).
+    """
+    module_to_group: dict[str, str] = {}
+    problems: list[str] = []
+    for group, modules in groups.items():
+        for module in modules:
+            if module in module_to_group:
+                problems.append(
+                    f"module {module} is in more than one group "
+                    f"({module_to_group[module]}, {group})"
+                )
+            module_to_group[module] = group
+    registry_modules = {spec.module for spec in registry.values()} - {XS_MODULE}
+    for module in sorted(registry_modules - set(module_to_group)):
+        problems.append(f"registry module {module} belongs to no group")
+    for module in sorted(set(module_to_group) - registry_modules):
+        problems.append(f"group module {module} is not a registry module")
+    if XS_MODULE in module_to_group:
+        problems.append("xs must not be grouped; xs features follow their base feature")
+    if problems:
+        raise ValueError("configs/model.yaml module_groups invalid: " + "; ".join(problems))
+    return module_to_group
+
+
+def feature_groups(
+    registry: dict[str, FeatureSpec], module_to_group: dict[str, str]
+) -> dict[str, str]:
+    """Return feature name -> group (xs features use their base feature's module)."""
+    result: dict[str, str] = {}
+    for name, spec in registry.items():
+        module = spec.module
+        if module == XS_MODULE:
+            if spec.base_feature is None:
+                raise ValueError(f"xs feature {name} has no base feature")
+            module = registry[spec.base_feature].module
+        result[name] = module_to_group[module]
+    return result
+
+
+__all__ = [
+    "ModelConfig",
+    "TierThresholds",
+    "feature_groups",
+    "load_model_config",
+    "validate_module_groups",
+]

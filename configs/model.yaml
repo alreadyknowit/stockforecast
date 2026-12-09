@@ -1,0 +1,21 @@
+# Modeling-dataset settings (Prompt 11 on).
+
+# Missing-data tiers. A feature's missing share is the fraction of NULL values
+# over a given set of rows (boundaries inclusive):
+#   core          missing share <= core_max_missing
+#   flagged       missing share <= flagged_max_missing
+#   experimental  above flagged_max_missing
+tiers:
+  core_max_missing: 0.10
+  flagged_max_missing: 0.40
+
+# Feature module groups (used for modeling from Prompt 12 on). Every registry
+# module must belong to exactly one group. Cross-sectional (xs) features are not
+# a module of their own here: each one follows the group of its base feature.
+module_groups:
+  price: [technical, technical_rel]
+  fundamental: [fundamental]
+  valuation: [valuation]
+  events: [events]
+  news: [news]
+  regime: [macro, fed, market]

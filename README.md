@@ -164,3 +164,51 @@ red-flag, material, leadership, and earnings items, rewrites every future
 headline, adds one synthetic future 8-K, Form 4, and headline per key with a
 past `event_time`, and flips the `news_sentiment` scores of future items. The
 events and news features must not change.
+
+## Modeling dataset (targets + features)
+
+`python -m stockforecast dataset build` writes one row per (configured ticker,
+grid Friday) for the whole grid (warmup + window weeks) to
+`data/datasets/dataset_<UTC timestamp>.parquet`, the per-feature status/reason
+rows it used to `dataset_<ts>.feature_status.parquet`, a manifest
+`dataset_<ts>.manifest.json`, and `data/datasets/latest.json` pointing at them.
+These are derived files and may be rebuilt. The builder never computes
+features: it reads `feature_values` and fails, listing the missing
+(ticker, grid_date) pairs, if any row of the grid lacks them. `features build`
+now covers the full grid by default (`--phase all`; `--phase window` builds
+only the window); run `features build-xs` afterwards for the `xs` columns.
+
+Target for grid Friday t and horizon h = `horizon_weeks`:
+
+- `base_day` = latest SPY trading date on or before t; base = `adj_close` there.
+- Target week = the Monday..Friday week ending on Friday t + h weeks;
+  target days = SPY trading days in it. `avg` = mean `adj_close` over all of
+  them. If any target day lacks a stock price (or the week has none), all
+  targets are NULL with `label_status` MISSING and a reason naming the days.
+- `y_total = ln(avg / base)`; `y_spy`, `y_sector` the same for SPY and the
+  sector ETF; `y_excess = y_total - y_spy`; `y_sector_excess = y_total - y_sector`.
+  A missing sector ETF only nulls the two sector targets (`sector_label_status`).
+- `label_available_time = grid_as_of(t + h weeks)`. Rows whose label time is
+  after the latest stored SPY price are PENDING (targets NULL) and are kept for
+  prediction.
+
+Prices are read through the as-of layer at the latest stored SPY price time.
+`adj_close` is only used as a ratio of dates from the same fetch (otherwise the
+row is MISSING), so later dividend or split rescaling cancels. **`y_total` is
+therefore a total-return target: dividends paid inside the 12 weeks are
+included.** The price forecast is `close_t * exp(predicted y_total)`, where
+`close_t` is the raw close on `base_day` (`base_close`); this is an
+approximation that ignores dividends.
+
+Missing-data tiers (`configs/model.yaml`): a feature's missing share over a set
+of rows gives tier core (<= `core_max_missing`), flagged (<= `flagged_max_missing`)
+or experimental. `train.tiers.feature_tiers(rows)` is a pure function; the
+manifest reports tiers over window-phase rows for information only.
+`integrity_score` is the share of non-NULL values among the window-core features.
+Module groups: price (technical, technical_rel), fundamental, valuation,
+events, news, regime (macro, fed, market); xs features follow the group of
+their base feature.
+
+Inspect with `dataset summary`, `dataset show TICKER --date YYYY-MM-DD`, and
+`dataset leak-check` (label time = as_of + h weeks, every target day after
+`base_day`, every feature row carries the row's as_of, late labels PENDING).

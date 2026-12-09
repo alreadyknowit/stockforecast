@@ -11,7 +11,7 @@ import pandas as pd
 import typer
 
 from stockforecast import __version__
-from stockforecast.asof import AsOfPanel, news_items_to_score
+from stockforecast.asof import AsOfPanel, latest_available_time, news_items_to_score
 from stockforecast.asof.report import (
     availability_none_summary,
     availability_report,
@@ -24,7 +24,6 @@ from stockforecast.calendar_utils import (
     grid_as_of,
     grid_trading_date,
     last_complete_friday,
-    trading_days,
     weekly_grid,
 )
 from stockforecast.features.cross_section import compute_cross_section
@@ -91,6 +90,15 @@ from stockforecast.ingest.spf import (
 )
 from stockforecast.settings import PROJECT_ROOT, load_settings
 from stockforecast.store import Store
+from stockforecast.train.dataset import (
+    DatasetError,
+    build_dataset,
+    feature_columns,
+    leak_check,
+    load_latest,
+    write_dataset,
+)
+from stockforecast.train.model_config import load_model_config
 
 app = typer.Typer(help="Tools for the stockforecast project.", no_args_is_help=True)
 config_app = typer.Typer(help="Inspect project configuration.", no_args_is_help=True)
@@ -1005,27 +1013,55 @@ def prices_weekly(
             "price data is not stored yet; run `stockforecast fetch prices` first"
         )
     with Store(config.settings.data_dir, read_only=True) as store:
-        dates = trading_days(store, first_monday, last_friday)
+        uncovered = store.missing_ranges(
+            "global", "price_daily", "SPY", first_monday, last_friday, retry_missing=True
+        )
+        spy_closes = store.query_observations(
+            scope="global",
+            dataset="price_daily",
+            key="SPY",
+            field="close",
+            event_from=first_monday,
+            event_to=last_friday,
+        )
+        dates = sorted({pd.Timestamp(value).date() for value in spy_closes["event_time"]})
         ticker_prices = store.query_observations(
             scope="ticker",
             dataset="price_daily",
             key=ticker.upper(),
-            field="close",
             event_from=first_monday,
             event_to=last_friday,
         )
 
     closes: dict[date, float] = {}
+    adj_closes: dict[date, float] = {}
     for row in ticker_prices.itertuples(index=False):
+        if row.field not in {"close", "adj_close"} or pd.isna(row.value_num):
+            continue
         event_day = pd.Timestamp(row.event_time).date()
-        closes[event_day] = float(row.value_num)
+        (closes if row.field == "close" else adj_closes)[event_day] = float(row.value_num)
 
     rows: list[dict[str, object]] = []
     for week in grid:
-        trading_day = grid_trading_date(week.date, dates)
         week_start = week.date - timedelta(days=4)
+        if any(start <= week.date and end >= week_start for start, end in uncovered):
+            # The SPY calendar is unknown here: report it instead of guessing days.
+            rows.append(
+                {
+                    "grid_friday": week.date,
+                    "trading_date": "MISSING (SPY not covered)",
+                    "close": "MISSING",
+                    "weekly_average_close": "MISSING",
+                    "adj_close": "MISSING",
+                    "weekly_average_adj_close": "MISSING",
+                    "trading_days": "MISSING",
+                }
+            )
+            continue
+        trading_day = grid_trading_date(week.date, dates)
         days_in_week = [day for day in dates if week_start <= day <= week.date]
         available_closes = [closes[day] for day in days_in_week if day in closes]
+        available_adj = [adj_closes[day] for day in days_in_week if day in adj_closes]
         rows.append(
             {
                 "grid_friday": week.date,
@@ -1034,12 +1070,19 @@ def prices_weekly(
                 "weekly_average_close": (
                     sum(available_closes) / len(available_closes) if available_closes else "MISSING"
                 ),
+                "adj_close": adj_closes.get(trading_day, "MISSING"),
+                "weekly_average_adj_close": (
+                    sum(available_adj) / len(available_adj) if available_adj else "MISSING"
+                ),
                 "trading_days": len(days_in_week),
             }
         )
     result = pd.DataFrame(rows)
     if csv_path is not None:
         result.to_csv(csv_path, index=False)
+    if uncovered:
+        ranges = ", ".join(f"{start}..{end}" for start, end in uncovered)
+        typer.echo(f"NOTE: SPY price_daily not covered for {ranges}; those weeks show MISSING.")
     typer.echo(result.to_string(index=False))
 
 
@@ -1340,10 +1383,17 @@ def features_build(
     as_of: str | None = typer.Option(
         None, "--as-of", help="One YYYY-MM-DD or UTC timestamp cutoff."
     ),
-    include_warmup: bool = typer.Option(False, "--include-warmup"),
+    phase: str = typer.Option(
+        "all",
+        "--phase",
+        help="Grid weeks to build: all (warmup + window, default) or window.",
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
     """Build and persist feature values on the configured weekly grid.
+
+    By default the full grid (warmup + window weeks) is built, as the modeling
+    dataset needs; ``--phase window`` builds only the forecast window.
 
     Global modules (macro, fed, market) are computed once per as_of and stored
     under ticker '*'; per-ticker modules are computed for each selected ticker.
@@ -1362,7 +1412,9 @@ def features_build(
             raise typer.BadParameter(str(error), param_hint="--as-of") from error
         grid = [(cutoff.date(), cutoff)]
     else:
-        warmup = resolved.settings.warmup_weeks if include_warmup else 0
+        if phase not in {"all", "window"}:
+            raise typer.BadParameter("--phase must be all or window", param_hint="--phase")
+        warmup = resolved.settings.warmup_weeks if phase == "all" else 0
         weeks = weekly_grid(
             date.today(),
             warmup_weeks=warmup,
@@ -2005,3 +2057,240 @@ class _NoPendingScorer:
 def grid_as_of_any(day: date) -> datetime:
     """Return the 21:00 UTC cutoff for any trading date (grid_as_of needs a Friday)."""
     return datetime.combine(day, time(hour=21), tzinfo=timezone.utc)
+
+
+# --------------------------------------------------------------------------- dataset
+
+dataset_app = typer.Typer(
+    help="Build and inspect the modeling dataset (targets + features).", no_args_is_help=True
+)
+app.add_typer(dataset_app, name="dataset")
+
+
+def _dataset_registry() -> dict[str, object]:
+    return feature_registry(load_feature_config())
+
+
+@dataset_app.command("build")
+def dataset_build() -> None:
+    """Build targets and the wide feature matrix from stored prices and feature_values."""
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    model_config = load_model_config()
+    registry = _dataset_registry()
+    try:
+        with Store(data_dir, read_only=True) as store:
+            build = build_dataset(
+                store,
+                resolved.tickers,
+                resolved.settings,
+                model_config,
+                registry,
+                date.today(),
+                PROJECT_ROOT / "configs",
+            )
+    except DatasetError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    paths = write_dataset(build, data_dir)
+    manifest = build.manifest
+    typer.echo(f"Dataset written: {paths['dataset']}")
+    typer.echo(f"Feature status: {paths['feature_status']}")
+    typer.echo(f"Manifest:       {paths['manifest']}")
+    typer.echo(f"Latest pointer: {paths['dataset'].parent / 'latest.json'}")
+    grid = manifest["grid"]
+    typer.echo(
+        f"Rows: {manifest['rows']['total']} = {len(manifest['tickers'])} tickers x "
+        f"{grid['weeks']} grid weeks ({grid['first']}..{grid['last']}); "
+        f"feature columns: {len(manifest['features'])}"
+    )
+    typer.echo(f"Rows by phase/label_status: {manifest['rows']['by_phase_and_label_status']}")
+
+
+def _print_manifest(manifest: dict[str, object]) -> None:
+    grid = manifest["grid"]
+    rows = manifest["rows"]
+    typer.echo(f"Built at:        {manifest['built_at']}")
+    typer.echo(f"Dataset file:    {manifest['dataset_file']}")
+    typer.echo(
+        "Tickers:         "
+        + ", ".join(
+            f"{item['ticker']} ({item['sector']}, {item['sector_etf']})"
+            for item in manifest["tickers"]
+        )
+    )
+    typer.echo(
+        f"Grid:            {grid['first']}..{grid['last']} ({grid['weeks']} weeks: "
+        f"warmup {grid['warmup_weeks']}, window {grid['window_weeks']} from {grid['window_first']})"
+    )
+    typer.echo(f"Horizon:         {manifest['horizon_weeks']} weeks")
+    typer.echo(f"Prices as of:    {manifest['price_as_of']}")
+    typer.echo(f"Rows:            {rows['total']}")
+    typer.echo(f"  by phase:            {rows['by_phase']}")
+    typer.echo(f"  by label_status:     {rows['by_label_status']}")
+    typer.echo(f"  by phase/status:     {rows['by_phase_and_label_status']}")
+    typer.echo(f"  sector label_status: {rows['by_sector_label_status']}")
+    typer.echo(
+        f"Tier thresholds: {manifest['tier_thresholds']} "
+        f"(computed over {manifest['tiers_computed_over']})"
+    )
+    typer.echo(f"Tier counts:     {manifest['tier_counts_window']}")
+    typer.echo("Module groups:")
+    for group, modules in manifest["module_groups"].items():
+        count = sum(1 for info in manifest["features"].values() if info["group"] == group)
+        typer.echo(f"  {group}: {','.join(modules)} ({count} features incl. xs)")
+    typer.echo("Config hashes (sha256):")
+    for name, digest in manifest["config_hashes"].items():
+        typer.echo(f"  {name}: {digest[:16]}...")
+
+
+@dataset_app.command("summary")
+def dataset_summary() -> None:
+    """Print the latest dataset manifest, label status per ticker, and most-missing features."""
+    resolved = load_settings()
+    try:
+        loaded = load_latest(Path(resolved.settings.data_dir))
+    except DatasetError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    _print_manifest(loaded.manifest)
+    typer.echo("")
+    typer.echo("label_status per ticker:")
+    table = pd.crosstab(loaded.frame["ticker"], loaded.frame["label_status"])
+    typer.echo(table.to_string())
+    reasons = loaded.frame.loc[loaded.frame["label_status"] == "MISSING"]
+    if not reasons.empty:
+        typer.echo("Most common MISSING label reasons:")
+        for (ticker, reason), count in (
+            reasons.groupby(["ticker", "label_reason"]).size().sort_values(ascending=False)
+        ).head(5).items():
+            typer.echo(f"  {ticker} x{count}: {reason}")
+    typer.echo("")
+    typer.echo("10 most-missing features over window rows:")
+    features = loaded.manifest["features"]
+    ranked = sorted(
+        features.items(),
+        key=lambda item: (-(item[1]["missing_share_window"] or 0.0), item[0]),
+    )[:10]
+    for name, info in ranked:
+        share = info["missing_share_window"]
+        typer.echo(
+            f"  {name:<40} {info['module']:<14} missing={share:.3f} tier={info['tier_window']}"
+        )
+
+
+def _format_number(value: object, digits: int = 6) -> str:
+    if value is None or (isinstance(value, float) and math.isnan(value)):
+        return "NULL"
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+@dataset_app.command("show")
+def dataset_show(
+    ticker: str,
+    show_date: str = typer.Option(..., "--date", help="Grid Friday YYYY-MM-DD."),
+) -> None:
+    """Print one dataset row: base, every target day, targets, and features by module."""
+    try:
+        wanted = date.fromisoformat(show_date)
+    except ValueError as error:
+        raise typer.BadParameter("--date must be YYYY-MM-DD", param_hint="--date") from error
+    resolved = load_settings()
+    try:
+        loaded = load_latest(Path(resolved.settings.data_dir))
+    except DatasetError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    frame = loaded.frame
+    match = frame.loc[(frame["ticker"] == ticker.upper()) & (frame["grid_date"] == wanted)]
+    if match.empty:
+        typer.echo(f"No dataset row for {ticker.upper()} on {wanted} (grid dates are Fridays).")
+        raise typer.Exit(1)
+    row = match.iloc[0]
+    typer.echo(f"Ticker {row['ticker']} ({row['sector']}, sector ETF {row['sector_etf']})")
+    typer.echo(f"grid_date:            {row['grid_date']} ({row['phase']})")
+    typer.echo(f"as_of:                {row['as_of']}")
+    typer.echo(f"base_day:             {row['base_day']}")
+    typer.echo(f"base adj_close:       {_format_number(row['base_adj_close'])}")
+    typer.echo(f"base close (raw):     {_format_number(row['base_close'])}")
+    typer.echo(f"target week:          {row['target_week_start']}..{row['target_week_end']}")
+    days = row["target_days"] or []
+    values = row["target_adj_close"] or []
+    if days:
+        typer.echo("target days (adj_close):")
+        for day, value in zip(days, values, strict=True):
+            typer.echo(f"  {day}  {_format_number(value)}")
+    else:
+        typer.echo("target days:          none")
+    typer.echo(f"avg adj_close:        {_format_number(row['avg_adj_close'])}")
+    for name in ("y_total", "y_spy", "y_sector", "y_excess", "y_sector_excess"):
+        typer.echo(f"{name + ':':<22}{_format_number(row[name])}")
+    typer.echo(f"label_available_time: {row['label_available_time']}")
+    typer.echo(f"label_status:         {row['label_status']}")
+    label_reason = row["label_reason"] if isinstance(row["label_reason"], str) else None
+    sector_reason = (
+        row["sector_label_reason"] if isinstance(row["sector_label_reason"], str) else None
+    )
+    if label_reason:
+        typer.echo(f"label_reason:         {label_reason}")
+    typer.echo(f"sector_label_status:  {row['sector_label_status']}")
+    if sector_reason and sector_reason != label_reason:
+        typer.echo(f"sector_label_reason:  {sector_reason}")
+    typer.echo(f"integrity_score:      {_format_number(row['integrity_score'], 3)}")
+    features = loaded.manifest["features"]
+    status = loaded.status
+    status = status.loc[
+        status["ticker"].isin([row["ticker"], GLOBAL_TICKER])
+        & (status["grid_date"] == row["grid_date"])
+    ].set_index("feature")
+    by_module: dict[str, list[str]] = {}
+    for name, info in features.items():
+        by_module.setdefault(info["module"], []).append(name)
+    for module, names in by_module.items():
+        group = (
+            "each follows its base feature's group"
+            if module == XS_MODULE
+            else f"group {features[names[0]]['group']}"
+        )
+        typer.echo(f"[{module}] ({group})")
+        for name in names:
+            value = row[name]
+            note = ""
+            if pd.isna(value) and name in status.index:
+                note = f"  MISSING: {status.loc[name, 'reason']}"
+            typer.echo(f"  {name:<44} {_format_number(value)}{note}")
+
+
+@dataset_app.command("leak-check")
+def dataset_leak_check() -> None:
+    """Assert label timing, target-day ordering, feature as_of, and PENDING rules."""
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    try:
+        loaded = load_latest(data_dir)
+    except DatasetError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    with Store(data_dir, read_only=True) as store:
+        latest = latest_available_time(store, "global", "price_daily", "SPY", "close")
+    ticker_features, global_features = feature_columns(_dataset_registry())
+    result = leak_check(
+        loaded.frame,
+        loaded.status,
+        int(loaded.manifest["horizon_weeks"]),
+        latest,
+        ticker_features,
+        global_features,
+    )
+    typer.echo(f"Dataset: {loaded.paths['dataset'].name}")
+    typer.echo(f"Latest stored SPY price available at: {latest}")
+    for name, count in result["counts"].items():
+        typer.echo(f"  {name}: {count}")
+    violations = result["violations"]
+    typer.echo(f"Violations: {len(violations)}")
+    for line in violations[:20]:
+        typer.echo(f"  {line}")
+    if violations:
+        raise typer.Exit(1)
