@@ -1,5 +1,9 @@
 """Command line interface for stockforecast."""
 
+import math
+import shutil
+import tempfile
+from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -16,11 +20,21 @@ from stockforecast.asof.report import (
 )
 from stockforecast.calendar_utils import (
     gradeable_until,
+    grid_as_of,
     grid_trading_date,
     last_complete_friday,
     trading_days,
     weekly_grid,
 )
+from stockforecast.features.fundamental import compute_fundamentals
+from stockforecast.features.registry import feature_registry, load_feature_config
+from stockforecast.features.service import (
+    FeatureService,
+    quarter_rows_for_storage,
+    rows_for_storage,
+)
+from stockforecast.features.technical import price_frame
+from stockforecast.features.valuation import market_cap_details
 from stockforecast.ingest.edgar import (
     FACT_DATASET,
     FILING_DATASET,
@@ -74,6 +88,7 @@ macro_app = typer.Typer(help="Inspect stored FRED macroeconomic data.", no_args_
 spf_app = typer.Typer(help="Inspect Philadelphia Fed SPF data.", no_args_is_help=True)
 fed_app = typer.Typer(help="Debug stored SPF and SEP forecasts.", no_args_is_help=True)
 news_app = typer.Typer(help="Inspect stored company news.", no_args_is_help=True)
+features_app = typer.Typer(help="Build and inspect point-in-time features.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(store_app, name="store")
 app.add_typer(report_app, name="report")
@@ -84,6 +99,7 @@ app.add_typer(macro_app, name="macro")
 app.add_typer(spf_app, name="spf")
 app.add_typer(fed_app, name="fed")
 app.add_typer(news_app, name="news")
+app.add_typer(features_app, name="features")
 asof_app = typer.Typer(help="Inspect information visible at a point in time.", no_args_is_help=True)
 app.add_typer(asof_app, name="asof")
 
@@ -1187,3 +1203,447 @@ def report_availability(
     typer.echo("NONE grid dates by family:")
     for family, count in availability_none_summary(report).items():
         typer.echo(f"  {family}: {count}")
+
+
+def _feature_modules(value: str | None, registry: dict[str, object]) -> set[str]:
+    allowed = {"technical", "fundamental", "valuation"}
+    if value is None or not value.strip():
+        return allowed
+    selected = {item.strip().lower() for item in value.split(",") if item.strip()}
+    unknown = sorted(selected - allowed)
+    if unknown or not selected:
+        raise typer.BadParameter(
+            "modules must be a comma-separated selection of technical,fundamental,valuation"
+        )
+    _ = registry
+    return selected
+
+
+def _configured_feature_tickers(config: object, tickers: str | None) -> list[object]:
+    configured = config.tickers
+    wanted = (
+        {item.strip().upper() for item in tickers.split(",") if item.strip()}
+        if tickers
+        else None
+    )
+    known = {item.ticker.upper() for item in configured}
+    unknown = sorted(wanted - known) if wanted is not None else []
+    if unknown:
+        raise typer.BadParameter(f"not found in configs/tickers.yaml: {', '.join(unknown)}")
+    return [item for item in configured if wanted is None or item.ticker.upper() in wanted]
+
+
+@features_app.command("list")
+def features_list(
+    module: str | None = typer.Option(None, "--module", help="Filter by module."),
+) -> None:
+    """Print the configured feature registry."""
+    config = load_feature_config()
+    registry = feature_registry(config)
+    selected = [
+        spec for spec in registry.values()
+        if module is None or spec.module == module.lower()
+    ]
+    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
+        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    typer.echo("name | module | min_history | inputs | xs | sector_rel | description")
+    for spec in selected:
+        typer.echo(
+            f"{spec.name} | {spec.module} | {spec.min_history} | "
+            f"{','.join(spec.inputs)} | {spec.xs} | {spec.sector_rel} | {spec.description}"
+        )
+    typer.echo(f"Total: {len(selected)} feature(s)")
+
+
+@features_app.command("build")
+def features_build(
+    tickers: str | None = typer.Option(
+        None, "--tickers", help="Comma-separated configured tickers."
+    ),
+    modules: str | None = typer.Option(None, "--modules", help="Comma-separated feature modules."),
+    as_of: str | None = typer.Option(
+        None, "--as-of", help="One YYYY-MM-DD or UTC timestamp cutoff."
+    ),
+    include_warmup: bool = typer.Option(False, "--include-warmup"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Build and persist feature values on the configured weekly grid."""
+    resolved = load_settings()
+    registry = feature_registry(load_feature_config())
+    selected_modules = _feature_modules(modules, registry)
+    selected_tickers = _configured_feature_tickers(resolved, tickers)
+    if not selected_tickers:
+        raise typer.BadParameter("no configured tickers selected")
+    if as_of is not None:
+        try:
+            cutoff = parse_as_of(as_of)
+        except ValueError as error:
+            raise typer.BadParameter(str(error), param_hint="--as-of") from error
+        grid = [(cutoff.date(), cutoff)]
+    else:
+        warmup = resolved.settings.warmup_weeks if include_warmup else 0
+        weeks = weekly_grid(
+            date.today(),
+            warmup_weeks=warmup,
+            window_weeks=resolved.settings.window_weeks,
+        )
+        grid = [(item.date, grid_as_of(item.date)) for item in weeks]
+    data_dir = Path(resolved.settings.data_dir)
+    if dry_run and not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+
+    ok_counts: Counter[str] = Counter()
+    missing_counts: Counter[str] = Counter()
+    reasons: dict[str, Counter[str]] = {}
+    row_count = 0
+    open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
+    with open_store as store:
+        run_id = "dry-run" if dry_run else store.begin_run("features build")
+        service = FeatureService(store)
+        for ticker_config in selected_tickers:
+            ticker = ticker_config.ticker.upper()
+            if not dry_run:
+                store.connection.execute("BEGIN TRANSACTION")
+            for grid_date, cutoff in grid:
+                computation = service.compute(ticker, cutoff, ticker_config.sector)
+                feature_rows = rows_for_storage(
+                    ticker, grid_date, cutoff, computation, selected_modules, run_id
+                )
+                row_count += len(feature_rows)
+                for row in feature_rows:
+                    if row["status"] == "OK":
+                        ok_counts[ticker] += 1
+                    else:
+                        missing_counts[ticker] += 1
+                        reasons.setdefault(ticker, Counter())[
+                            row["reason"] or "unspecified missing reason"
+                        ] += 1
+                if not dry_run:
+                    store.replace_feature_values(ticker, cutoff, feature_rows)
+                    if selected_modules & {"fundamental", "valuation"}:
+                        store.replace_quarterly_flows(
+                            ticker,
+                            grid_date,
+                            cutoff,
+                            quarter_rows_for_storage(computation.fundamental_context),
+                            run_id,
+                        )
+            if not dry_run:
+                store.connection.execute("COMMIT")
+        if not dry_run:
+            store.end_run(run_id, f"feature_rows={row_count}")
+
+    typer.echo(
+        f"Grid dates: {len(grid)}; tickers: {len(selected_tickers)}; "
+        f"modules: {','.join(sorted(selected_modules))}; rows: {row_count}"
+    )
+    for ticker_config in selected_tickers:
+        ticker = ticker_config.ticker.upper()
+        typer.echo(
+            f"{ticker}: OK={ok_counts[ticker]} MISSING={missing_counts[ticker]}"
+        )
+        if reasons.get(ticker):
+            typer.echo("  top missing reasons:")
+            for reason, count in reasons[ticker].most_common(5):
+                typer.echo(f"    {count}: {reason}")
+    if dry_run:
+        typer.echo("Dry run: no derived rows were written.")
+    else:
+        typer.echo(f"Feature values written to {data_dir / 'store.duckdb'}")
+
+
+@features_app.command("show")
+def features_show(
+    ticker: str,
+    feature_date: str | None = typer.Option(None, "--date", help="Grid date YYYY-MM-DD."),
+    last: int | None = typer.Option(None, "--last", min=1, help="Show the latest N grid dates."),
+    module: str | None = typer.Option(None, "--module"),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write the matrix to CSV."),
+) -> None:
+    """Print a feature-by-date matrix for one ticker."""
+    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
+        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    resolved = load_settings()
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    with Store(data_dir, read_only=True) as store:
+        values = store.read_feature_values(ticker=ticker, module=module.lower() if module else None)
+    if values.empty:
+        typer.echo(f"No feature values stored for {ticker.upper()}.")
+        return
+    if feature_date is not None:
+        try:
+            wanted = date.fromisoformat(feature_date)
+        except ValueError as error:
+            raise typer.BadParameter("--date must be YYYY-MM-DD", param_hint="--date") from error
+        values = values.loc[pd.to_datetime(values["grid_date"]).dt.date == wanted]
+    else:
+        dates = sorted({pd.Timestamp(value).date() for value in values["grid_date"]})
+        if last is not None:
+            dates = dates[-last:]
+        else:
+            dates = dates[-1:]
+        values = values.loc[pd.to_datetime(values["grid_date"]).dt.date.isin(dates)]
+    if values.empty:
+        typer.echo("No feature values match the requested dates.")
+        return
+    matrix = values.pivot(index="grid_date", columns="feature", values="value").sort_index()
+    matrix.index = pd.to_datetime(matrix.index).date
+    matrix.index.name = "grid_date"
+    if csv_path is not None:
+        matrix.to_csv(csv_path, na_rep="NA")
+        typer.echo(f"CSV written: {csv_path}")
+    typer.echo(matrix.to_string(na_rep="NA"))
+
+
+@features_app.command("coverage")
+def features_coverage(
+    tickers: str | None = typer.Option(None, "--tickers"),
+    module: str | None = typer.Option(None, "--module"),
+) -> None:
+    """Summarize stored OK and MISSING feature rows."""
+    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
+        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    resolved = load_settings()
+    selected = _configured_feature_tickers(resolved, tickers)
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    frames = []
+    with Store(data_dir, read_only=True) as store:
+        for ticker_config in selected:
+            frames.append(
+                store.read_feature_values(
+                    ticker=ticker_config.ticker,
+                    module=module.lower() if module else None,
+                )
+            )
+    values = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    if values.empty:
+        typer.echo("No stored feature values match these filters.")
+        return
+    typer.echo("feature | OK | MISSING | first_date_OK | common_missing_reason")
+    for feature, group in values.groupby("feature", sort=True):
+        ok = group.loc[group["status"] == "OK"]
+        missing = group.loc[group["status"] == "MISSING"]
+        first_ok = (
+            str(pd.to_datetime(ok["grid_date"]).dt.date.min()) if not ok.empty else "NA"
+        )
+        common_reason = (
+            Counter(str(value) for value in missing["reason"].dropna()).most_common(1)[0][0]
+            if not missing.empty and not missing["reason"].dropna().empty else "NA"
+        )
+        typer.echo(
+            f"{feature} | {len(ok)} | {len(missing)} | {first_ok} | {common_reason}"
+        )
+
+
+@features_app.command("explain")
+def features_explain(
+    ticker: str,
+    feature_date: str = typer.Option(..., "--date", help="As-of date or timestamp."),
+    feature: str = typer.Option(..., "--feature"),
+) -> None:
+    """Show a feature and its calculation inputs for one ticker and cutoff."""
+    import pprint
+
+    config = load_feature_config()
+    registry = feature_registry(config)
+    if feature not in registry:
+        raise typer.BadParameter(f"unknown feature: {feature}", param_hint="--feature")
+    try:
+        cutoff = parse_as_of(feature_date)
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--date") from error
+    resolved = load_settings()
+    ticker_config = next(
+        (item for item in resolved.tickers if item.ticker.upper() == ticker.upper()), None
+    )
+    if ticker_config is None:
+        raise typer.BadParameter(f"{ticker.upper()} is not in configs/tickers.yaml")
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    with Store(data_dir, read_only=True) as store:
+        computation = FeatureService(store).compute(
+            ticker.upper(), cutoff, ticker_config.sector
+        )
+    value = computation.values[feature]
+    typer.echo(f"Ticker: {ticker.upper()}")
+    typer.echo(f"As of: {cutoff.isoformat()}")
+    typer.echo(f"Feature: {feature} ({registry[feature].module})")
+    typer.echo(f"Description: {registry[feature].description}")
+    typer.echo(f"Status: {value.status}")
+    typer.echo(f"Value: {value.value if value.value is not None else 'NA'}")
+    if value.reason:
+        typer.echo(f"Reason: {value.reason}")
+    if value.details:
+        typer.echo("Intermediate values:")
+        typer.echo(pprint.pformat(value.details, width=100, sort_dicts=False))
+
+
+@features_app.command("leak-check")
+def features_leak_check(
+    ticker: str,
+    feature_date: str = typer.Option(..., "--date", help="As-of date or timestamp."),
+) -> None:
+    """Poison future rows in a temporary store copy and compare every feature."""
+    resolved = load_settings()
+    ticker_config = next(
+        (item for item in resolved.tickers if item.ticker.upper() == ticker.upper()), None
+    )
+    if ticker_config is None:
+        raise typer.BadParameter(f"{ticker.upper()} is not in configs/tickers.yaml")
+    try:
+        cutoff = parse_as_of(feature_date)
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--date") from error
+    data_dir = Path(resolved.settings.data_dir)
+    database = data_dir / "store.duckdb"
+    if not database.is_file():
+        raise typer.BadParameter(f"no stored data found at {database}")
+    with Store(data_dir, read_only=True) as store:
+        original = FeatureService(store).compute(
+            ticker.upper(), cutoff, ticker_config.sector
+        ).values
+    with tempfile.TemporaryDirectory(prefix="stockforecast-leak-check-") as temporary:
+        copy_dir = Path(temporary)
+        shutil.copy2(database, copy_dir / "store.duckdb")
+        wal = database.with_name(database.name + ".wal")
+        if wal.is_file():
+            shutil.copy2(wal, copy_dir / wal.name)
+        with Store(copy_dir) as poisoned_store:
+            poison = poisoned_store.poison_observations_after(cutoff)
+        with Store(copy_dir, read_only=True) as store:
+            poisoned = FeatureService(store).compute(
+                ticker.upper(), cutoff, ticker_config.sector
+            ).values
+    differences = []
+    for name in sorted(original):
+        left, right = original[name], poisoned[name]
+        same = left.status == right.status and left.reason == right.reason
+        if left.value is None or right.value is None:
+            same = same and left.value is None and right.value is None
+        else:
+            same = same and math.isclose(
+                left.value, right.value, rel_tol=1e-12, abs_tol=1e-12
+            )
+        if not same:
+            differences.append(name)
+    typer.echo(f"Temporary copy: {copy_dir} (deleted)")
+    typer.echo(f"Future observation rows poisoned: {poison['poisoned_rows']}")
+    typer.echo(
+        f"Future splits poisoned: {poison['future_splits']} "
+        f"(older price rows rescaled to match: {poison['rescaled_price_rows']})"
+    )
+    typer.echo(f"Features compared: {len(original)}")
+    typer.echo(f"Differences: {differences}")
+
+
+@features_app.command("check-splits")
+def features_check_splits(ticker: str) -> None:
+    """Show reconstructed price and market cap around every stored split."""
+    symbol = ticker.upper()
+    resolved = load_settings()
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    flag_threshold = 0.25
+    with Store(data_dir, read_only=True) as store:
+        service = FeatureService(store)
+        now = datetime.now(timezone.utc)
+        price_panel = next(
+            (
+                panel
+                for panel in (
+                    service._panel(scope, "price_daily", symbol)
+                    for scope in ("ticker", "sector", "global")
+                )
+                if not panel.at(now).empty
+            ),
+            None,
+        )
+        if price_panel is None:
+            typer.echo(f"{symbol}: no stored price history.")
+            return
+        all_visible = price_panel.at(now)
+        splits = all_visible.loc[all_visible["field"].eq("split_ratio")].sort_values(
+            "event_time"
+        )
+        if splits.empty:
+            typer.echo(f"{symbol}: no split records in stored price history.")
+            return
+        trading_dates = sorted(
+            {
+                pd.Timestamp(value).date()
+                for value in all_visible.loc[all_visible["field"].eq("close"), "event_time"]
+            }
+        )
+        fact_panel = service._panel("ticker", "edgar_fact", symbol)
+        filing_panel = service._panel("ticker", "edgar_filing", symbol)
+
+        def cap_at(day: date) -> dict[str, object]:
+            cutoff = grid_as_of_any(day)
+            visible_prices = price_panel.at(cutoff)
+            _, context = compute_fundamentals(
+                day,
+                fact_panel.at(cutoff),
+                filing_panel.at(cutoff),
+                service.mapping,
+                service.settings["fundamental"],
+            )
+            return market_cap_details(
+                symbol,
+                day,
+                cutoff,
+                price_frame(visible_prices, day),
+                price_panel.split_rescaling_rows(day),
+                visible_prices,
+                context.balances.get("shares_outstanding"),
+            )
+
+        typer.echo(
+            "split_date | ratio | day_before | day_after | close_before | close_after | "
+            "price_actual_before | price_actual_after | shares_before | shares_after | "
+            "mcap_before | mcap_after | mcap_change | result"
+        )
+        for split in splits.itertuples(index=False):
+            split_day = pd.Timestamp(split.event_time).date()
+            before_dates = [day for day in trading_dates if day < split_day]
+            after_dates = [day for day in trading_dates if day >= split_day]
+            if not before_dates or not after_dates:
+                typer.echo(
+                    f"{split_day} | {split.value_num:g} | NA | NA | NA | NA | NA | NA | NA | "
+                    "NA | NA | NA | NA | MISSING: no trading date on one side of the split"
+                )
+                continue
+            before_day, after_day = before_dates[-1], after_dates[0]
+            before, after = cap_at(before_day), cap_at(after_day)
+
+            def number(details: dict[str, object], key: str) -> str:
+                value = details.get(key)
+                return "NA" if value is None else f"{float(value):,.4f}"
+
+            before_cap, after_cap = before.get("value"), after.get("value")
+            if before_cap is None or after_cap is None or float(before_cap) == 0:
+                change = "NA"
+                result = "MISSING: " + str(
+                    before.get("reason") or after.get("reason") or "market cap unavailable"
+                )
+            else:
+                relative = float(after_cap) / float(before_cap) - 1.0
+                change = f"{relative:+.2%}"
+                result = "FLAG" if abs(relative) > flag_threshold else "OK"
+            typer.echo(
+                f"{split_day} | {split.value_num:g} | {before_day} | {after_day} | "
+                f"{number(before, 'close')} | {number(after, 'close')} | "
+                f"{number(before, 'price_actual')} | {number(after, 'price_actual')} | "
+                f"{number(before, 'shares_actual')} | {number(after, 'shares_actual')} | "
+                f"{number(before, 'value')} | {number(after, 'value')} | {change} | {result}"
+            )
+
+
+def grid_as_of_any(day: date) -> datetime:
+    """Return the 21:00 UTC cutoff for any trading date (grid_as_of needs a Friday)."""
+    return datetime.combine(day, time(hour=21), tzinfo=timezone.utc)

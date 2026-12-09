@@ -37,3 +37,11 @@ ALFRED vintages can be sparse: unchanged projections retain their earlier
 release date. The future as-of layer must select the latest available vintage
 separately for each observation (`event_time`) with `available_time` on or
 before the as-of date.
+
+Feature returns and price-relative technical features use `adj_close` only as
+ratios between two dates visible by the as-of cutoff. They never use an
+adjusted-close level as a feature. The provider retroactively rescales adjusted
+prices for later dividends, so ratios between two dates both on or before the
+cutoff remain invariant. Valuation reconstructs market capitalization on the
+actual share basis by undoing split rescaling in the stored close and scaling
+filing share counts only for splits already effective by the cutoff.

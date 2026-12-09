@@ -1,0 +1,111 @@
+calendar_days_per_week: 7
+calendar_days_per_year: 365
+trading_days_per_year: 252
+
+technical:
+  return_weeks:
+    ret_1w: 1
+    ret_4w: 4
+    ret_12w: 12
+    ret_26w: 26
+    ret_52w: 52
+  momentum_weeks: 52
+  momentum_skip_weeks: 4
+  volatility_days:
+    vol_21d: 21
+    vol_63d: 63
+    vol_126d: 126
+  downside_volatility_days: 63
+  volatility_ratio_short_days: 21
+  volatility_ratio_long_days: 126
+  sma_days:
+    sma50_ratio: 50
+    sma200_ratio: 200
+  range_days: 252
+  drawdown_days: 126
+  rsi_days: 14
+  volume_ratio_short_days: 21
+  volume_ratio_long_days: 126
+  beta_days: 252
+  beta_min_overlapping_days: 200
+  correlation_days: 126
+  correlation_min_overlapping_days: 100
+  rsi_smoothing: wilder
+
+fundamental:
+  quarter_gap_days_min: 80
+  quarter_gap_days_max: 100
+  ttm_quarters: 4
+  yoy_quarters: 4
+  yoy_history_quarters: 8
+  yoy_comparison_quarters: 4
+  yoy_quarter_offset: 4
+  quarterly_growth_history: 5
+  capex_sign: positive_payment
+  percentage_point_scale: 100
+
+dcf:
+  g0_min: -0.05
+  g0_max: 0.25
+  terminal_growth: 0.025
+  fade_years: 5
+  equity_risk_premium: 0.05
+  beta_min: 0.6
+  beta_max: 1.8
+  maximum_treasury_age_days: 7
+  treasury_percent_scale: 0.01
+  minimum_spread_over_terminal_growth: 0.01
+  excluded_sectors:
+    - Financials
+    - Real Estate
+
+registry:
+  ret_1w: {module: technical, description: Adjusted-close return over one calendar week, min_history: 5, inputs: [price_daily], xs: true, sector_rel: true}
+  ret_4w: {module: technical, description: Adjusted-close return over four calendar weeks, min_history: 21, inputs: [price_daily], xs: true, sector_rel: true}
+  ret_12w: {module: technical, description: Adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily], xs: true, sector_rel: true}
+  ret_26w: {module: technical, description: Adjusted-close return over twenty-six calendar weeks, min_history: 127, inputs: [price_daily], xs: true, sector_rel: true}
+  ret_52w: {module: technical, description: Adjusted-close return over fifty-two calendar weeks, min_history: 253, inputs: [price_daily], xs: true, sector_rel: true}
+  mom_12_1: {module: technical, description: Adjusted-close return from twelve months ago to one month ago, min_history: 253, inputs: [price_daily], xs: true, sector_rel: true}
+  vol_21d: {module: technical, description: Annualized standard deviation of daily log returns over twenty-one trading days, min_history: 22, inputs: [price_daily], xs: true, sector_rel: false}
+  vol_63d: {module: technical, description: Annualized standard deviation of daily log returns over sixty-three trading days, min_history: 64, inputs: [price_daily], xs: true, sector_rel: false}
+  vol_126d: {module: technical, description: Annualized standard deviation of daily log returns over 126 trading days, min_history: 127, inputs: [price_daily], xs: true, sector_rel: false}
+  downside_vol_63d: {module: technical, description: Annualized standard deviation of negative daily log returns over sixty-three trading days, min_history: 64, inputs: [price_daily], xs: true, sector_rel: false}
+  vol_ratio_21_126: {module: technical, description: Twenty-one-day annualized volatility divided by 126-day annualized volatility, min_history: 127, inputs: [price_daily], xs: true, sector_rel: false}
+  sma50_ratio: {module: technical, description: Adjusted close divided by its fifty-day mean minus one, min_history: 50, inputs: [price_daily], xs: true, sector_rel: true}
+  sma200_ratio: {module: technical, description: Adjusted close divided by its 200-day mean minus one, min_history: 200, inputs: [price_daily], xs: true, sector_rel: true}
+  pos_in_52w_range: {module: technical, description: Adjusted close position between the 252-day low and high, min_history: 252, inputs: [price_daily], xs: true, sector_rel: true}
+  max_drawdown_126d: {module: technical, description: Maximum peak-to-trough drawdown over 126 trading days, min_history: 126, inputs: [price_daily], xs: true, sector_rel: false}
+  rsi_14: {module: technical, description: Fourteen-day Wilder relative strength index, min_history: 15, inputs: [price_daily], xs: true, sector_rel: true}
+  volume_ratio_21_126: {module: technical, description: Twenty-one-day mean volume divided by 126-day mean volume, min_history: 126, inputs: [price_daily], xs: true, sector_rel: false}
+  beta_252d: {module: technical, description: OLS covariance beta against SPY daily log returns over 252 aligned sessions, min_history: 200, inputs: [price_daily], xs: true, sector_rel: false}
+  corr_spy_126d: {module: technical, description: Correlation with SPY daily log returns over 126 aligned sessions, min_history: 100, inputs: [price_daily], xs: true, sector_rel: false}
+  dividend_yield_ttm: {module: technical, description: Cash dividends in the last 365 days divided by the visible close, min_history: 1, inputs: [price_daily], xs: true, sector_rel: false}
+  rev_ttm_growth_yoy: {module: fundamental, description: Latest four-quarter revenue divided by the preceding four-quarter revenue minus one, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: false}
+  rev_growth_yoy_q: {module: fundamental, description: Latest fiscal quarter revenue divided by the same quarter one year earlier minus one, min_history: 5, inputs: [edgar_fact], xs: true, sector_rel: false}
+  gross_margin_ttm: {module: fundamental, description: Four-quarter gross profit divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  op_margin_ttm: {module: fundamental, description: Four-quarter operating income divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  net_margin_ttm: {module: fundamental, description: Four-quarter net income divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  op_margin_chg_yoy: {module: fundamental, description: Latest four-quarter operating margin minus the prior-year four-quarter margin in percentage points, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: true}
+  fcf_ttm_margin: {module: fundamental, description: Four-quarter operating cash flow less positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  capex_intensity: {module: fundamental, description: Four-quarter positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  net_debt_to_ebitda: {module: fundamental, description: Latest debt less cash divided by four-quarter operating income plus depreciation and amortization, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  debt_to_equity: {module: fundamental, description: Latest current and noncurrent debt divided by latest equity, min_history: 1, inputs: [edgar_fact], xs: true, sector_rel: true}
+  interest_coverage: {module: fundamental, description: Four-quarter operating income divided by four-quarter interest expense, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  roe_ttm: {module: fundamental, description: Four-quarter net income divided by latest equity, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  roa_ttm: {module: fundamental, description: Four-quarter net income divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  accruals_ratio: {module: fundamental, description: Four-quarter net income less operating cash flow divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  asset_turnover_ttm: {module: fundamental, description: Four-quarter revenue divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  days_since_filing: {module: fundamental, description: Calendar days since the latest visible 10-K or 10-Q filing, min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  earnings_yield: {module: valuation, description: Four-quarter net income divided by split-basis market capitalization, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  pe_ttm: {module: valuation, description: Split-basis market capitalization divided by positive four-quarter net income, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  ps_ttm: {module: valuation, description: Split-basis market capitalization divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  pb: {module: valuation, description: Split-basis market capitalization divided by positive latest equity, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  fcf_yield: {module: valuation, description: Four-quarter free cash flow divided by split-basis market capitalization, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  ev: {module: valuation, description: Split-basis market capitalization plus latest net debt, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  ev_to_ebitda_ttm: {module: valuation, description: Enterprise value divided by positive four-quarter EBITDA, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  ev_to_sales_ttm: {module: valuation, description: Enterprise value divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  log_market_cap: {module: valuation, description: Natural logarithm of split-basis market capitalization, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: false}
+  dcf_to_mcap: {module: valuation, description: Fixed-rule five-year equity DCF divided by market capitalization, min_history: 8, inputs: [edgar_fact, price_daily, fred_series], xs: true, sector_rel: true}
+  dcf_log_ratio: {module: valuation, description: Natural logarithm of fixed-rule DCF divided by market capitalization, min_history: 8, inputs: [edgar_fact, price_daily, fred_series], xs: true, sector_rel: true}
+  dcf_g0: {module: valuation, description: Revenue growth input clipped to configured DCF bounds, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: false}
+  dcf_r: {module: valuation, description: DGS10 plus clipped SPY beta times the configured equity risk premium, min_history: 200, inputs: [fred_series, price_daily], xs: true, sector_rel: false}

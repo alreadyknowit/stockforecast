@@ -68,6 +68,37 @@ CREATE TABLE IF NOT EXISTS fetch_runs (
     finished_at TIMESTAMP,
     note VARCHAR
 );
+
+CREATE TABLE IF NOT EXISTS feature_values (
+    ticker VARCHAR NOT NULL,
+    grid_date DATE NOT NULL,
+    as_of TIMESTAMP NOT NULL,
+    feature VARCHAR NOT NULL,
+    module VARCHAR NOT NULL,
+    value DOUBLE,
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'MISSING')),
+    reason VARCHAR,
+    computed_at TIMESTAMP NOT NULL,
+    run_id VARCHAR NOT NULL,
+    PRIMARY KEY (ticker, as_of, feature)
+);
+
+CREATE TABLE IF NOT EXISTS quarterly_flows (
+    ticker VARCHAR NOT NULL,
+    grid_date DATE NOT NULL,
+    as_of TIMESTAMP NOT NULL,
+    item VARCHAR NOT NULL,
+    period_end DATE NOT NULL,
+    value DOUBLE NOT NULL,
+    available_time TIMESTAMP NOT NULL,
+    accession VARCHAR,
+    tag VARCHAR NOT NULL,
+    duration VARCHAR NOT NULL,
+    derived BOOLEAN NOT NULL,
+    source_facts VARCHAR NOT NULL,
+    run_id VARCHAR NOT NULL,
+    PRIMARY KEY (ticker, as_of, item, period_end)
+);
 """
 
 
@@ -722,10 +753,194 @@ class Store:
         return pd.DataFrame(report_rows, columns=columns)
 
     def table_counts(self) -> dict[str, int]:
-        """Return row counts for the three store tables."""
+        """Return row counts for the original observation, ledger, and run tables."""
         return {
             table: self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
             for table in ("observations", "coverage", "fetch_runs")
+        }
+
+    def replace_feature_values(
+        self,
+        ticker: str,
+        as_of: datetime,
+        rows: list[dict[str, Any]],
+    ) -> int:
+        """Replace derived values for the selected ticker and cutoff."""
+        if not rows:
+            return 0
+        cutoff = _as_utc_naive(as_of, "as_of")
+        feature_names = sorted({str(row["feature"]) for row in rows})
+        placeholders = ", ".join("?" for _ in feature_names)
+        self.connection.execute(
+            f"DELETE FROM feature_values WHERE ticker = ? AND as_of = ? "
+            f"AND feature IN ({placeholders})",
+            [ticker.upper(), cutoff, *feature_names],
+        )
+        prepared = []
+        for row in rows:
+            status = str(row["status"])
+            if status not in {"OK", "MISSING"}:
+                raise ValueError("feature status must be OK or MISSING")
+            value = row.get("value")
+            if status == "OK" and value is None:
+                raise ValueError("an OK feature must have a value")
+            if status == "MISSING" and not row.get("reason"):
+                raise ValueError("a MISSING feature must have a reason")
+            prepared.append(
+                (
+                    ticker.upper(),
+                    _as_date(row["grid_date"], "grid_date"),
+                    cutoff,
+                    str(row["feature"]),
+                    str(row["module"]),
+                    None if value is None else float(value),
+                    status,
+                    row.get("reason"),
+                    _as_utc_naive(row["computed_at"], "computed_at"),
+                    str(row["run_id"]),
+                )
+            )
+        self._insert_frame("feature_values", prepared)
+        return len(prepared)
+
+    def read_feature_values(
+        self,
+        *,
+        ticker: str | None = None,
+        as_of: datetime | None = None,
+        module: str | None = None,
+    ) -> pd.DataFrame:
+        """Read derived feature values without accessing raw observations."""
+        filters: list[str] = []
+        parameters: list[Any] = []
+        if ticker is not None:
+            filters.append("ticker = ?")
+            parameters.append(ticker.upper())
+        if as_of is not None:
+            filters.append("as_of = ?")
+            parameters.append(_as_utc_naive(as_of, "as_of"))
+        if module is not None:
+            filters.append("module = ?")
+            parameters.append(module)
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        return self.connection.execute(
+            "SELECT * FROM feature_values" + where + " ORDER BY ticker, as_of, feature",
+            parameters,
+        ).fetchdf()
+
+    def replace_quarterly_flows(
+        self,
+        ticker: str,
+        grid_date: date,
+        as_of: datetime,
+        rows: list[dict[str, Any]],
+        run_id: str,
+    ) -> int:
+        """Replace a ticker's derived quarterly flow rows for one as-of cutoff."""
+        cutoff = _as_utc_naive(as_of, "as_of")
+        normalized_ticker = ticker.upper()
+        self.connection.execute(
+            "DELETE FROM quarterly_flows WHERE ticker = ? AND as_of = ?",
+            [normalized_ticker, cutoff],
+        )
+        prepared = [
+            (
+                normalized_ticker,
+                _as_date(grid_date, "grid_date"),
+                cutoff,
+                str(row["item"]),
+                _as_date(row["end"], "period_end"),
+                float(row["value"]),
+                _as_utc_naive(row["available_time"], "available_time"),
+                row.get("accession"),
+                str(row["tag"]),
+                str(row["duration"]),
+                bool(row["derived"]),
+                json.dumps(row.get("source_facts", []), default=str, sort_keys=True),
+                run_id,
+            )
+            for row in rows
+        ]
+        if prepared:
+            self._insert_frame("quarterly_flows", prepared)
+        return len(prepared)
+
+    def _insert_frame(self, table: str, rows: list[tuple[Any, ...]]) -> None:
+        """Insert many derived rows in one statement (executemany is very slow in DuckDB)."""
+        columns = [
+            row[0]
+            for row in self.connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = ? ORDER BY ordinal_position",
+                [table],
+            ).fetchall()
+        ]
+        frame = pd.DataFrame.from_records(rows, columns=columns)
+        if "value" in frame and table == "feature_values":
+            frame["value"] = frame["value"].astype("float64")
+        self.connection.register("_derived_rows", frame)
+        try:
+            self.connection.execute(f"INSERT INTO {table} SELECT * FROM _derived_rows")
+        finally:
+            self.connection.unregister("_derived_rows")
+
+    def poison_observations_after(self, as_of: datetime, factor: float = 7.3) -> dict[str, int]:
+        """Corrupt every fact with available_time > as_of; for diagnostic copies only.
+
+        Numeric values are multiplied by ``factor`` and text values replaced with
+        garbage. A future split_ratio is special: the stored OHLC/volume/dividend
+        history is already rescaled by it, so poisoning only the ratio would
+        describe a world that cannot exist. To build a consistent alternative
+        future, the older price levels of that symbol are rescaled to match the
+        poisoned ratio (prices / factor, volume x factor), exactly as the
+        provider would have done had that split happened. Every price ratio is
+        unchanged by this, so a feature that changes reveals a real leak.
+        """
+        cutoff = _as_utc_naive(as_of, "as_of")
+        connection = self.connection
+        poisoned = int(
+            connection.execute(
+                "SELECT COUNT(*) FROM observations WHERE available_time > ?", [cutoff]
+            ).fetchone()[0]
+        )
+        future_splits = connection.execute(
+            """SELECT scope, key, event_time FROM observations
+               WHERE dataset = 'price_daily' AND field = 'split_ratio'
+                 AND available_time > ? AND value_num IS NOT NULL""",
+            [cutoff],
+        ).fetchall()
+        rescaled = 0
+        for scope, key, split_day in future_splits:
+            where = """dataset = 'price_daily' AND scope = ? AND key = ?
+                       AND event_time < ? AND available_time <= ?"""
+            parameters = [scope, key, split_day, cutoff]
+            rescaled += int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM observations WHERE {where}", parameters
+                ).fetchone()[0]
+            )
+            connection.execute(
+                f"""UPDATE observations
+                    SET value_num = CASE
+                        WHEN field = 'volume' THEN value_num * ?
+                        WHEN field IN ('open', 'high', 'low', 'close', 'adj_close', 'dividend')
+                            THEN value_num / ?
+                        ELSE value_num END
+                    WHERE {where} AND value_num IS NOT NULL""",
+                [factor, factor, *parameters],
+            )
+        connection.execute(
+            """UPDATE observations
+               SET value_num = CASE WHEN value_num IS NULL THEN NULL ELSE value_num * ? END,
+                   value_text = CASE WHEN value_text IS NULL THEN NULL
+                                     ELSE 'POISONED FUTURE VALUE' END
+               WHERE available_time > ?""",
+            [factor, cutoff],
+        )
+        return {
+            "poisoned_rows": poisoned,
+            "future_splits": len(future_splits),
+            "rescaled_price_rows": rescaled,
         }
 
     def distinct_observation_keys(self) -> int:

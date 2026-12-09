@@ -7,3 +7,5 @@
 7. Before finishing any task: run `ruff check .` and `pytest`; both must pass.
 8. Final message of every task: what you changed, the exact commands to try it, and test results. Do not implement anything beyond the requested scope.
 9. Code under `features/`, `train/`, `models/`, `evaluate/`, and `infer/` must access stored facts through the `asof` package. It must not call `Store.query_observations` or open DuckDB files directly.
+
+Derived tables may be rebuilt; observations never.

@@ -1,0 +1,75 @@
+flows:
+  revenue:
+    tags:
+      - us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax
+      - us-gaap:Revenues
+      - us-gaap:SalesRevenueNet
+    sign: reported
+  cost_of_revenue:
+    tags:
+      - us-gaap:CostOfGoodsAndServicesSold
+      - us-gaap:CostOfRevenue
+      - us-gaap:CostOfGoodsAndServicesSoldExcludingDepreciationDepletionAndAmortization
+    sign: reported
+  gross_profit:
+    tags:
+      - us-gaap:GrossProfit
+    sign: reported
+  operating_income:
+    tags:
+      - us-gaap:OperatingIncomeLoss
+    sign: reported
+  net_income:
+    tags:
+      - us-gaap:NetIncomeLoss
+      - us-gaap:ProfitLoss
+    sign: reported
+  cfo:
+    tags:
+      - us-gaap:NetCashProvidedByUsedInOperatingActivities
+    sign: reported
+  capex:
+    tags:
+      - us-gaap:PaymentsToAcquirePropertyPlantAndEquipment
+      - us-gaap:PaymentsToAcquireProductiveAssets
+      - us-gaap:PaymentsToAcquireProductiveAssetsPropertyPlantAndEquipmentAndIntangibleAssets
+    # Capex is kept as a positive cash payment; FCF = CFO - capex.
+    sign: positive_payment
+  d_and_a:
+    tags:
+      - us-gaap:DepreciationDepletionAndAmortization
+      - us-gaap:DepreciationDepletionAndAmortizationPropertyPlantAndEquipment
+    sign: reported
+  interest_expense:
+    tags:
+      - us-gaap:InterestExpenseNonOperating
+      - us-gaap:InterestExpense
+      - us-gaap:InterestExpenseDebt
+      - us-gaap:InterestAndDebtExpense
+    sign: reported
+balances:
+  total_assets:
+    tags:
+      - us-gaap:Assets
+  total_liabilities:
+    tags:
+      - us-gaap:Liabilities
+  equity:
+    tags:
+      - us-gaap:StockholdersEquity
+      - us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest
+  cash:
+    tags:
+      - us-gaap:CashAndCashEquivalentsAtCarryingValue
+      - us-gaap:CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents
+  debt_current:
+    tags:
+      - us-gaap:LongTermDebtCurrent
+      - us-gaap:ShortTermBorrowings
+  debt_noncurrent:
+    tags:
+      - us-gaap:LongTermDebtNoncurrent
+      - us-gaap:LongTermDebt
+  shares_outstanding:
+    tags:
+      - dei:EntityCommonStockSharesOutstanding
