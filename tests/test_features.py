@@ -23,7 +23,7 @@ from stockforecast.features.registry import (
 )
 from stockforecast.features.service import FeatureService
 from stockforecast.features.technical import compute_technical, price_frame
-from stockforecast.features.types import FeatureValue
+from stockforecast.features.types import GLOBAL_MODULES, TICKER_MODULES, FeatureValue
 from stockforecast.features.valuation import dcf_features, market_cap_details
 from stockforecast.store import Store
 
@@ -633,6 +633,174 @@ def _full_fixture(store: Store) -> None:
         )
     )
     _write(store, rows)
+    # Extra tickers (for the cross-sectional layer) need history only up to shortly after AS_OF.
+    short = [index for index, day in enumerate(days) if SHORT_START <= day <= SHORT_END]
+    for scale, symbol in zip((1.1, 0.9), EXTRA_TICKERS):
+        _write(
+            store,
+            _price_rows(
+                symbol,
+                [days[index] for index in short],
+                [ticker[index] * scale * (1.0 + 0.001 * math.sin(index * scale)) for index in
+                 short],
+            ),
+        )
+        extra_rows = []
+        for row in rows:
+            copy = {**row, "key": symbol}
+            if copy["value_num"] is not None:
+                copy["value_num"] = copy["value_num"] * scale
+            extra_rows.append(copy)
+        _write(store, extra_rows)
+    _global_fixture(store, days, spy)
+
+
+EXTRA_TICKERS = ("FIXB", "FIXC")
+SPF_DOC_VERIFIED = """# SPF mean-level column suffixes (test fixture)
+
+| Suffix | Type | Period represented |
+| --- | --- | --- |
+| `1` | Historical value | The quarter before the survey quarter (`t−1`). |
+| `2` | Forecast / nowcast | The current survey quarter (`t`). |
+| `3` | Forecast | One quarter after the survey quarter (`t+1`). |
+| `4` | Forecast | Two quarters after the survey quarter (`t+2`). |
+"""
+# (survey, deadline, release) - 2025Q3 is released after AS_OF and must not be used.
+SPF_SURVEYS = (
+    ("2025Q1", date(2025, 2, 11), date(2025, 2, 14)),
+    ("2025Q2", date(2025, 5, 13), date(2025, 5, 16)),
+    ("2025Q3", date(2025, 8, 12), date(2025, 8, 15)),
+)
+
+
+def _eod(day: date) -> datetime:
+    return datetime.combine(day, time(23, 59, 59), tzinfo=timezone.utc)
+
+
+def _month_starts(first: date, count: int) -> list[date]:
+    return [
+        date(first.year + (first.month - 1 + index) // 12, (first.month - 1 + index) % 12 + 1, 1)
+        for index in range(count)
+    ]
+
+
+def _spf_rows(variable: str, survey: str, deadline: date, release: date, base: float) -> list[dict]:
+    text = json.dumps({"survey": survey, "release_flag": None})
+    return [
+        _row(
+            "global",
+            "spf_mean_level",
+            variable,
+            f"{variable}:{variable}{suffix}",
+            deadline,
+            _eod(release),
+            base + 0.1 * index,
+            text,
+        )
+        for index, suffix in enumerate(["1", "2", "3", "4", "5", "6"])
+    ]
+
+
+SHORT_START, SHORT_END = date(2024, 5, 1), date(2025, 7, 31)
+
+
+def _global_fixture(store: Store, days: list[date], spy: list[float]) -> None:
+    """Macro, SEP, SPF, QQQ and sector-ETF rows on clearly named fixture series."""
+    rows: list[dict] = []
+    daily = {
+        "DFF": 4.33, "DFEDTARU": 4.5, "DFEDTARL": 4.25, "DGS3MO": 4.4, "DGS2": 3.9,
+        "T10Y2Y": 0.4, "T10Y3M": -0.1, "T5YIE": 2.3, "VIXCLS": 17.0, "DTWEXBGS": 120.0,
+        "DCOILWTICO": 70.0, "DCOILBRENTEU": 74.0, "BAMLH0A0HYM2": 3.1,
+    }
+    recent = [day for day in days if date(2024, 9, 1) <= day <= date(2025, 7, 31)]
+    for series_id, level in daily.items():
+        for index, day in enumerate(days if series_id == "VIXCLS" else recent):
+            value = level * (1.0 + 0.02 * math.sin(index * 0.3 + len(series_id)))
+            if series_id in {"DFEDTARU", "DFEDTARL"}:
+                value = level
+            rows.append(
+                _row("global", "fred_series", series_id, series_id, day,
+                     _eod(day + timedelta(days=1)), value)
+            )
+    calendar = [date(2024, 6, 20) + timedelta(days=offset) for offset in range(410)]
+    for series_id, level in (("USEPUINDXD", 150.0), ("WLEMUINDXD", 90.0)):
+        for index, day in enumerate(calendar):
+            rows.append(
+                _row("global", "fred_series", series_id, series_id, day,
+                     _eod(day + timedelta(days=1)), level + 20 * math.sin(index * 0.05))
+            )
+    monthly = {
+        "CPIAUCSL": (300.0, 0.003), "CPILFESL": (310.0, 0.0025), "PCEPILFE": (120.0, 0.002),
+        "UNRATE": (3.8, 0.004), "PAYEMS": (155000.0, 0.001), "INDPRO": (102.0, 0.001),
+    }
+    for series_id, (level, growth) in monthly.items():
+        for index, event in enumerate(_month_starts(date(2022, 1, 1), 46)):
+            available = _eod(event + timedelta(days=41))
+            value = level * (1.0 + growth) ** index
+            rows.append(
+                _row("global", "fred_series", series_id, series_id, event, available, value)
+            )
+            # A later annual revision of every observation (a future vintage at AS_OF).
+            rows.append(
+                _row("global", "fred_series", series_id, series_id, event,
+                     _eod(date(2026, 2, 13)), value * 1.001)
+            )
+    first_saturday = date(2023, 1, 7)
+    for index in range(150):
+        event = first_saturday + timedelta(days=7 * index)
+        rows.append(
+            _row("global", "fred_series", "ICSA", "ICSA", event, _eod(event + timedelta(days=5)),
+                 220000.0 + 1000.0 * math.sin(index))
+        )
+    for index, event in enumerate(_month_starts(date(2022, 1, 1), 46)[::3]):
+        rows.append(
+            _row("global", "fred_series", "GDPC1", "GDPC1", event,
+                 _eod(event + timedelta(days=120)), 22000.0 * 1.006 ** index)
+        )
+    sep = {
+        # series: [(event_time, available day, value)]
+        "FEDTARMD": [
+            (date(2025, 1, 1), date(2024, 12, 18), 3.9),
+            (date(2026, 1, 1), date(2024, 12, 18), 3.4),
+            (date(2026, 1, 1), date(2025, 6, 18), 3.6),
+            (date(2027, 1, 1), date(2025, 6, 18), 3.4),
+            (date(2026, 1, 1), date(2025, 9, 17), 3.1),
+        ],
+        "FEDTARCTM": [(date(2025, 1, 1), date(2025, 6, 18), 3.9)],
+        "FEDTARMDLR": [
+            (date(2024, 12, 18), date(2024, 12, 18), 3.0),
+            (date(2025, 6, 18), date(2025, 6, 18), 3.0),
+            (date(2025, 9, 17), date(2025, 9, 17), 3.1),
+        ],
+        "FEDTARCTMLR": [(date(2025, 6, 18), date(2025, 6, 18), 3.0)],
+    }
+    for series_id, items in sep.items():
+        for event, available, value in items:
+            rows.append(
+                _row("global", "fred_series", series_id, series_id, event, _eod(available), value)
+            )
+    for survey, deadline, release in SPF_SURVEYS:
+        shift = {"2025Q1": 0.0, "2025Q2": 0.2, "2025Q3": 0.5}[survey]
+        for variable, base in (("TBILL", 4.2), ("TBOND", 4.5), ("UNEMP", 4.1), ("RGDP", 23000.0)):
+            rows.extend(_spf_rows(variable, survey, deadline, release, base + shift))
+    _write(store, rows)
+    short = [index for index, day in enumerate(days) if SHORT_START <= day <= SHORT_END]
+    _write(
+        store,
+        _price_rows(
+            "QQQ", [days[index] for index in short], [spy[index] * 1.1 for index in short],
+            scope="global",
+        ),
+    )
+    _write(
+        store,
+        _price_rows(
+            "XLK",
+            [days[index] for index in short],
+            [spy[index] * (1.0 + 0.0005 * math.cos(index)) for index in short],
+            scope="sector",
+        ),
+    )
 
 
 @pytest.fixture(scope="module")
@@ -658,17 +826,49 @@ def _settings_namespace(data_dir: Path) -> SimpleNamespace:
     )
 
 
+FIXTURE_TICKERS = [
+    SimpleNamespace(ticker=symbol, sector="Technology", sector_etf="XLK")
+    for symbol in (FIXTURE_TICKER, *EXTRA_TICKERS)
+]
+
+
+def _fixture_service(store: Store, doc: Path) -> FeatureService:
+    service = FeatureService(store, spf_columns_doc=doc)
+    service.settings["xs"] = {"min_universe": 3, "min_sector_size": 3}
+    return service
+
+
+def _every_feature(service: FeatureService, as_of: datetime) -> dict[str, FeatureValue]:
+    base, xs = service.compute_cross_section(as_of, FIXTURE_TICKERS)
+    return {
+        **base[FIXTURE_TICKER],
+        **service.compute_global(as_of).values,
+        **xs[FIXTURE_TICKER],
+    }
+
+
+@pytest.fixture
+def spf_doc(tmp_path: Path) -> Path:
+    path = tmp_path / "spf_columns.md"
+    path.write_text(SPF_DOC_VERIFIED, encoding="utf-8")
+    return path
+
+
 def test_future_poisoning_leaves_every_registered_feature_identical(
-    tmp_path: Path, full_fixture_template: Path
+    tmp_path: Path, full_fixture_template: Path, spf_doc: Path
 ) -> None:
+    """Generic leak test over ALL registered features: ticker, global, and xs."""
     with Store(_copy_fixture(full_fixture_template, tmp_path)) as store:
-        before = FeatureService(store).compute(FIXTURE_TICKER, AS_OF, "Technology").values
+        before = _every_feature(_fixture_service(store, spf_doc), AS_OF)
         poison = store.poison_observations_after(AS_OF)
-        after = FeatureService(store).compute(FIXTURE_TICKER, AS_OF, "Technology").values
+        after = _every_feature(_fixture_service(store, spf_doc), AS_OF)
     assert poison["poisoned_rows"] > 0 and poison["future_splits"] == 1
     assert set(before) == set(REGISTRY)
-    ok = [name for name, value in before.items() if value.status == "OK"]
-    assert len(ok) == len(REGISTRY), {n: v.reason for n, v in before.items() if v.status != "OK"}
+    assert {spec.module for spec in REGISTRY.values()} == {
+        "technical", "fundamental", "valuation", "technical_rel", "macro", "fed", "market", "xs"
+    }
+    not_ok = {name: value.reason for name, value in before.items() if value.status != "OK"}
+    assert not not_ok, not_ok
     for name in REGISTRY:
         assert _same(before[name], after[name]), name
 
@@ -763,13 +963,33 @@ def test_feature_cli_smoke(
     assert listed.exit_code == 0, listed.stdout
     assert "dcf_log_ratio" in listed.stdout and "ret_1w" not in listed.stdout
 
+    ticker_count = sum(spec.module in TICKER_MODULES for spec in REGISTRY.values())
+    global_count = sum(spec.module in GLOBAL_MODULES for spec in REGISTRY.values())
+    xs_count = sum(spec.module == "xs" for spec in REGISTRY.values())
     built = runner.invoke(cli.app, ["features", "build", "--as-of", "2025-06-27"])
     assert built.exit_code == 0, built.stdout
-    assert f"{FIXTURE_TICKER}: OK={len(REGISTRY)} MISSING=0" in built.stdout
+    assert f"{FIXTURE_TICKER}: OK={ticker_count} MISSING=0" in built.stdout
+    assert f"GLOBAL: OK={global_count} MISSING=0" in built.stdout
     rebuilt = runner.invoke(cli.app, ["features", "build", "--as-of", "2025-06-27"])
     assert rebuilt.exit_code == 0, rebuilt.stdout
     with Store(data_dir, read_only=True) as store:
-        assert len(store.read_feature_values(ticker=FIXTURE_TICKER)) == len(REGISTRY)
+        assert len(store.read_feature_values(ticker=FIXTURE_TICKER)) == ticker_count
+        assert len(store.read_feature_values(ticker="*")) == global_count
+
+    # One configured ticker: every xs feature is NULL because the universe is too small.
+    built_xs = runner.invoke(cli.app, ["features", "build-xs"])
+    assert built_xs.exit_code == 0, built_xs.stdout
+    assert f"{FIXTURE_TICKER}: OK=0 MISSING={xs_count}" in built_xs.stdout
+    assert "universe too small (n=1 < min_universe=20)" in built_xs.stdout
+
+    shown_global = runner.invoke(cli.app, ["features", "show", "GLOBAL", "--last", "1"])
+    assert shown_global.exit_code == 0, shown_global.stdout
+    assert "cpi_yoy" in shown_global.stdout and "rsi_14" not in shown_global.stdout
+    shown_with = runner.invoke(
+        cli.app, ["features", "show", FIXTURE_TICKER, "--last", "1", "--with-global"]
+    )
+    assert shown_with.exit_code == 0, shown_with.stdout
+    assert "rsi_14" in shown_with.stdout and "sep_ff_longrun" in shown_with.stdout
 
     shown = runner.invoke(
         cli.app,
@@ -780,7 +1000,24 @@ def test_feature_cli_smoke(
 
     coverage = runner.invoke(cli.app, ["features", "coverage", "--module", "technical"])
     assert coverage.exit_code == 0, coverage.stdout
-    assert "vol_21d | 1 | 0 | 2025-06-27" in coverage.stdout
+    assert "vol_21d | technical | 1 | 0 | 2025-06-27" in coverage.stdout
+    coverage_all = runner.invoke(cli.app, ["features", "coverage"])
+    assert "cpi_yoy | macro | 1 | 0 | 2025-06-27" in coverage_all.stdout
+    assert "xs_rank__ret_4w | xs | 0 | 1 | NA | universe too small" in coverage_all.stdout
+
+    for feature, expected in (
+        ("cpi_yoy", "available_time"),
+        ("sep_ff_cur_year_minus_now", "vintage_release_date"),
+        ("spf_tbill_chg_1q", "2025Q2"),
+        ("xs_rank__ret_4w", "universe too small"),
+        ("rel_sector_ret_4w", "XLK"),
+    ):
+        result = runner.invoke(
+            cli.app,
+            ["features", "explain", FIXTURE_TICKER, "--date", "2025-06-27", "--feature", feature],
+        )
+        assert result.exit_code == 0, result.stdout
+        assert expected in result.stdout, (feature, result.stdout)
 
     explained = runner.invoke(
         cli.app,

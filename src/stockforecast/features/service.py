@@ -1,28 +1,36 @@
-"""As-of orchestration for the technical, fundamental, and valuation modules."""
+"""As-of orchestration for per-ticker, global, and cross-sectional feature modules."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
-from stockforecast.asof import AsOfPanel
+from stockforecast.asof import AsOfPanel, ledger_status
+from stockforecast.features.cross_section import compute_cross_section
+from stockforecast.features.fed import FedInputs, SpfMapping, compute_fed, read_spf_mapping
 from stockforecast.features.fundamental import (
     FundamentalContext,
     compute_fundamentals,
 )
+from stockforecast.features.macro import MACRO_SERIES, MacroInputs, compute_macro
+from stockforecast.features.market import compute_market, compute_technical_rel
 from stockforecast.features.registry import (
     feature_registry,
     load_feature_config,
     load_fundamentals_map,
 )
+from stockforecast.features.series import SeriesView
 from stockforecast.features.technical import compute_technical, price_frame
-from stockforecast.features.types import FeatureSpec, FeatureValue
+from stockforecast.features.types import GLOBAL_TICKER, XS_MODULE, FeatureSpec, FeatureValue
 from stockforecast.features.valuation import compute_valuation
+from stockforecast.settings import PROJECT_ROOT
 from stockforecast.store import Store
+
+LEDGER_START = date(1900, 1, 1)
 
 
 @dataclass
@@ -37,19 +45,145 @@ class FeatureComputation:
     treasury_rows: pd.DataFrame
 
 
+@dataclass
+class GlobalComputation:
+    values: dict[str, FeatureValue]
+    registry: dict[str, FeatureSpec]
+    spf_mapping: SpfMapping
+
+
 class FeatureService:
-    """Compute features for one ticker and one point-in-time cutoff."""
+    """Compute features for one ticker (or the global row) at one point-in-time cutoff."""
 
     def __init__(
         self,
         store: Store,
         config_dir: Path | str | None = None,
+        spf_columns_doc: Path | str | None = None,
     ) -> None:
         self.store = store
         self.settings = load_feature_config(config_dir)
         self.mapping = load_fundamentals_map(config_dir)
         self.registry = feature_registry(self.settings)
         self._panels: dict[tuple[str, str, str], AsOfPanel] = {}
+        self._ledgers: dict[str, list[tuple[date, date, str, str | None]]] = {}
+        doc = Path(spf_columns_doc or self.settings["fed"]["spf_columns_doc"])
+        self.spf_columns_doc = doc if doc.is_absolute() else PROJECT_ROOT / doc
+        self._spf_mapping: SpfMapping | None = None
+
+    @property
+    def spf_mapping(self) -> SpfMapping:
+        if self._spf_mapping is None:
+            self._spf_mapping = read_spf_mapping(self.spf_columns_doc)
+        return self._spf_mapping
+
+    def _ledger_reason(self, series_id: str, day: date) -> str | None:
+        """Explain a gap from the coverage ledger (why data is absent), never a value."""
+        if series_id not in self._ledgers:
+            self._ledgers[series_id] = [
+                (segment.start, segment.end, segment.status, segment.reason)
+                for segment in ledger_status(
+                    self.store,
+                    "global",
+                    "fred_series",
+                    series_id,
+                    LEDGER_START,
+                    date.today() + timedelta(days=1),
+                )
+            ]
+        for start, end, status, reason in self._ledgers[series_id]:
+            if start <= day <= end and status != "OK":
+                detail = f": {reason}" if reason else ""
+                return f"ledger {status} for {series_id} {start}..{end}{detail}"
+        return None
+
+    def compute_global(self, as_of: datetime) -> GlobalComputation:
+        """Compute the macro, fed, and market modules once for an as_of (ticker '*')."""
+        if as_of.tzinfo is None:
+            raise ValueError("as_of must be timezone-aware")
+        cutoff = as_of.astimezone(timezone.utc)
+        series = {
+            series_id: SeriesView(
+                series_id,
+                self._panel("global", "fred_series", series_id).at(cutoff),
+                cutoff,
+                field=series_id,
+            )
+            for series_id in MACRO_SERIES
+        }
+        macro = compute_macro(
+            MacroInputs(as_of=cutoff, series=series, ledger_reason=self._ledger_reason),
+            self.settings,
+            self.registry,
+        )
+        fed_config = self.settings["fed"]
+        spf_rows = {
+            str(code): self._panel("global", "spf_mean_level", str(code)).at(cutoff)
+            for code in fed_config["spf_variables"].values()
+        }
+        sep_rows = {
+            str(series_id): self._panel("global", "fred_series", str(series_id)).at(cutoff)
+            for series_id in {
+                fed_config["sep_median"],
+                fed_config["sep_median_longrun"],
+                *fed_config["sep_age_series"],
+            }
+        }
+        fed = compute_fed(
+            FedInputs(
+                as_of=cutoff,
+                spf_rows=spf_rows,
+                sep_rows=sep_rows,
+                spf_mapping=self.spf_mapping,
+            ),
+            macro,
+            self.settings,
+            self.registry,
+        )
+        market_config = self.settings["market"]
+        spy = price_frame(
+            self._panel("global", "price_daily", market_config["spy"]).at(cutoff), cutoff.date()
+        )
+        qqq = price_frame(
+            self._panel("global", "price_daily", market_config["qqq"]).at(cutoff), cutoff.date()
+        )
+        market = compute_market(cutoff.date(), spy, qqq, self.settings, self.registry)
+        return GlobalComputation(
+            values={**macro, **fed, **market},
+            registry=self.registry,
+            spf_mapping=self.spf_mapping,
+        )
+
+    def compute_cross_section(
+        self,
+        as_of: datetime,
+        tickers: list[Any],
+        modules: set[str] | None = None,
+    ) -> tuple[dict[str, dict[str, FeatureValue]], dict[str, dict[str, FeatureValue]]]:
+        """Compute base features for every configured ticker, then same-date xs features.
+
+        Returns (base values by ticker, xs values by ticker). Used by explain and
+        leak-check; ``features build-xs`` reads the stored values instead.
+        """
+        base: dict[str, dict[str, FeatureValue]] = {}
+        sectors: dict[str, str] = {}
+        for item in tickers:
+            symbol = item.ticker.upper()
+            base[symbol] = self.compute(
+                symbol, as_of, item.sector, sector_etf=getattr(item, "sector_etf", None)
+            ).values
+            sectors[symbol] = item.sector
+        xs = compute_cross_section(
+            {
+                ticker: {name: (value.value, value.reason) for name, value in values.items()}
+                for ticker, values in base.items()
+            },
+            sectors,
+            self.settings,
+            self.registry,
+            modules,
+        )
+        return base, xs
 
     def _panel(self, scope: str, dataset: str, key: str) -> AsOfPanel:
         identity = (scope, dataset, key.upper())
@@ -64,6 +198,7 @@ class FeatureService:
         ticker: str,
         as_of: datetime,
         sector: str,
+        sector_etf: str | None = None,
     ) -> FeatureComputation:
         if as_of.tzinfo is None:
             raise ValueError("as_of must be timezone-aware")
@@ -108,8 +243,23 @@ class FeatureService:
             self.settings,
             self.registry,
         )
+        sector_rows = (
+            self._panel("sector", "price_daily", sector_etf).at(cutoff)
+            if sector_etf
+            else pd.DataFrame()
+        )
+        relative = compute_technical_rel(
+            ticker,
+            cutoff.date(),
+            price_data,
+            spy_data,
+            sector_etf,
+            price_frame(sector_rows, cutoff.date()),
+            self.settings,
+            self.registry,
+        )
         return FeatureComputation(
-            values={**technical, **fundamental_values, **valuation_values},
+            values={**technical, **fundamental_values, **valuation_values, **relative},
             registry=self.registry,
             fundamental_context=context,
             dcf_details=dcf_details,
@@ -170,8 +320,58 @@ def rows_for_storage(
     ]
 
 
+def global_rows_for_storage(
+    grid_date: date,
+    computation: GlobalComputation,
+    modules: set[str],
+    run_id: str,
+    computed_at: datetime | None = None,
+) -> list[dict[str, Any]]:
+    timestamp = computed_at or datetime.now(timezone.utc)
+    return [
+        {
+            "grid_date": grid_date,
+            "computed_at": timestamp,
+            "run_id": run_id,
+            "feature": name,
+            "module": module,
+            "value": value.value,
+            "status": value.status,
+            "reason": value.reason,
+        }
+        for name, value in computation.values.items()
+        if (module := computation.registry[name].module) in modules
+    ]
+
+
+def xs_rows_for_storage(
+    grid_date: date,
+    values: dict[str, FeatureValue],
+    run_id: str,
+    computed_at: datetime | None = None,
+) -> list[dict[str, Any]]:
+    timestamp = computed_at or datetime.now(timezone.utc)
+    return [
+        {
+            "grid_date": grid_date,
+            "computed_at": timestamp,
+            "run_id": run_id,
+            "feature": name,
+            "module": XS_MODULE,
+            "value": value.value,
+            "status": value.status,
+            "reason": value.reason,
+        }
+        for name, value in values.items()
+    ]
+
+
 __all__ = [
+    "GLOBAL_TICKER",
     "FeatureComputation",
+    "GlobalComputation",
+    "global_rows_for_storage",
+    "xs_rows_for_storage",
     "FeatureService",
     "quarter_rows_for_storage",
     "rows_for_storage",

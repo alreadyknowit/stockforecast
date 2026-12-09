@@ -59,53 +59,208 @@ dcf:
     - Financials
     - Real Estate
 
+macro:
+  # Staleness: a value is NULL when the age of its latest visible observation
+  # (as_of minus that observation's available_time) exceeds max_age_days.
+  max_age_days_by_frequency:
+    daily: 7
+    weekly: 14
+    monthly: 75
+    quarterly: 150
+  # Per-series overrides of the frequency default (days). Empty = use defaults.
+  max_age_days: {}
+  frequency:
+    DFF: daily
+    DFEDTARU: daily
+    DFEDTARL: daily
+    DGS3MO: daily
+    DGS2: daily
+    DGS10: daily
+    T10Y2Y: daily
+    T10Y3M: daily
+    T5YIE: daily
+    VIXCLS: daily
+    DTWEXBGS: daily
+    DCOILWTICO: daily
+    DCOILBRENTEU: daily
+    BAMLH0A0HYM2: daily
+    USEPUINDXD: daily
+    WLEMUINDXD: daily
+    CPIAUCSL: monthly
+    CPILFESL: monthly
+    PCEPILFE: monthly
+    UNRATE: monthly
+    PAYEMS: monthly
+    INDPRO: monthly
+    ICSA: weekly
+    GDPC1: quarterly
+  # The older endpoint of a change must lie within this many days before its target date.
+  change_base_max_gap_days: 7
+  vix_percentile_observations: 252
+  uncertainty_short_days: 28
+  uncertainty_long_days: 364
+  # Minimum share of calendar days with an observation inside an uncertainty window.
+  uncertainty_min_coverage: 0.8
+
+fed:
+  # Read before computing SPF features; if missing or marked UNVERIFIED the SPF
+  # features are NULL ("skipped") and only SEP and market-implied ones are computed.
+  spf_columns_doc: docs/spf_columns.md
+  spf_variables:
+    tbill: TBILL
+    tbond: TBOND
+    unemp: UNEMP
+    rgdp: RGDP
+  sep_median: FEDTARMD
+  sep_median_longrun: FEDTARMDLR
+  sep_age_series: [FEDTARMD, FEDTARMDLR, FEDTARCTM, FEDTARCTMLR]
+
+market:
+  spy: SPY
+  qqq: QQQ
+  return_weeks:
+    spy_ret_4w: 4
+    spy_ret_12w: 12
+    spy_ret_26w: 26
+  volatility_days: 21
+  drawdown_days: 252
+  sma_days: 200
+  relative_return_weeks:
+    rel_spy_ret_4w: 4
+    rel_spy_ret_12w: 12
+    rel_spy_ret_26w: 26
+    rel_spy_ret_52w: 52
+  sector_return_weeks:
+    rel_sector_ret_4w: 4
+    rel_sector_ret_12w: 12
+    rel_sector_ret_26w: 26
+
+xs:
+  min_universe: 20
+  min_sector_size: 4
+
 registry:
-  ret_1w: {module: technical, description: Adjusted-close return over one calendar week, min_history: 5, inputs: [price_daily], xs: true, sector_rel: true}
-  ret_4w: {module: technical, description: Adjusted-close return over four calendar weeks, min_history: 21, inputs: [price_daily], xs: true, sector_rel: true}
-  ret_12w: {module: technical, description: Adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily], xs: true, sector_rel: true}
-  ret_26w: {module: technical, description: Adjusted-close return over twenty-six calendar weeks, min_history: 127, inputs: [price_daily], xs: true, sector_rel: true}
-  ret_52w: {module: technical, description: Adjusted-close return over fifty-two calendar weeks, min_history: 253, inputs: [price_daily], xs: true, sector_rel: true}
-  mom_12_1: {module: technical, description: Adjusted-close return from twelve months ago to one month ago, min_history: 253, inputs: [price_daily], xs: true, sector_rel: true}
-  vol_21d: {module: technical, description: Annualized standard deviation of daily log returns over twenty-one trading days, min_history: 22, inputs: [price_daily], xs: true, sector_rel: false}
+  ret_1w: {module: technical, description: Adjusted-close return over one calendar week, min_history: 5, inputs: [price_daily], xs: false, sector_rel: false}
+  ret_4w: {module: technical, description: Adjusted-close return over four calendar weeks, min_history: 21, inputs: [price_daily], xs: true, sector_rel: false}
+  ret_12w: {module: technical, description: Adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily], xs: true, sector_rel: false}
+  ret_26w: {module: technical, description: Adjusted-close return over twenty-six calendar weeks, min_history: 127, inputs: [price_daily], xs: false, sector_rel: false}
+  ret_52w: {module: technical, description: Adjusted-close return over fifty-two calendar weeks, min_history: 253, inputs: [price_daily], xs: true, sector_rel: false}
+  mom_12_1: {module: technical, description: Adjusted-close return from twelve months ago to one month ago, min_history: 253, inputs: [price_daily], xs: true, sector_rel: false}
+  vol_21d: {module: technical, description: Annualized standard deviation of daily log returns over twenty-one trading days, min_history: 22, inputs: [price_daily], xs: false, sector_rel: false}
   vol_63d: {module: technical, description: Annualized standard deviation of daily log returns over sixty-three trading days, min_history: 64, inputs: [price_daily], xs: true, sector_rel: false}
-  vol_126d: {module: technical, description: Annualized standard deviation of daily log returns over 126 trading days, min_history: 127, inputs: [price_daily], xs: true, sector_rel: false}
-  downside_vol_63d: {module: technical, description: Annualized standard deviation of negative daily log returns over sixty-three trading days, min_history: 64, inputs: [price_daily], xs: true, sector_rel: false}
-  vol_ratio_21_126: {module: technical, description: Twenty-one-day annualized volatility divided by 126-day annualized volatility, min_history: 127, inputs: [price_daily], xs: true, sector_rel: false}
-  sma50_ratio: {module: technical, description: Adjusted close divided by its fifty-day mean minus one, min_history: 50, inputs: [price_daily], xs: true, sector_rel: true}
-  sma200_ratio: {module: technical, description: Adjusted close divided by its 200-day mean minus one, min_history: 200, inputs: [price_daily], xs: true, sector_rel: true}
-  pos_in_52w_range: {module: technical, description: Adjusted close position between the 252-day low and high, min_history: 252, inputs: [price_daily], xs: true, sector_rel: true}
-  max_drawdown_126d: {module: technical, description: Maximum peak-to-trough drawdown over 126 trading days, min_history: 126, inputs: [price_daily], xs: true, sector_rel: false}
-  rsi_14: {module: technical, description: Fourteen-day Wilder relative strength index, min_history: 15, inputs: [price_daily], xs: true, sector_rel: true}
-  volume_ratio_21_126: {module: technical, description: Twenty-one-day mean volume divided by 126-day mean volume, min_history: 126, inputs: [price_daily], xs: true, sector_rel: false}
+  vol_126d: {module: technical, description: Annualized standard deviation of daily log returns over 126 trading days, min_history: 127, inputs: [price_daily], xs: false, sector_rel: false}
+  downside_vol_63d: {module: technical, description: Annualized standard deviation of negative daily log returns over sixty-three trading days, min_history: 64, inputs: [price_daily], xs: false, sector_rel: false}
+  vol_ratio_21_126: {module: technical, description: Twenty-one-day annualized volatility divided by 126-day annualized volatility, min_history: 127, inputs: [price_daily], xs: false, sector_rel: false}
+  sma50_ratio: {module: technical, description: Adjusted close divided by its fifty-day mean minus one, min_history: 50, inputs: [price_daily], xs: false, sector_rel: false}
+  sma200_ratio: {module: technical, description: Adjusted close divided by its 200-day mean minus one, min_history: 200, inputs: [price_daily], xs: false, sector_rel: false}
+  pos_in_52w_range: {module: technical, description: Adjusted close position between the 252-day low and high, min_history: 252, inputs: [price_daily], xs: false, sector_rel: false}
+  max_drawdown_126d: {module: technical, description: Maximum peak-to-trough drawdown over 126 trading days, min_history: 126, inputs: [price_daily], xs: false, sector_rel: false}
+  rsi_14: {module: technical, description: Fourteen-day Wilder relative strength index, min_history: 15, inputs: [price_daily], xs: true, sector_rel: false}
+  volume_ratio_21_126: {module: technical, description: Twenty-one-day mean volume divided by 126-day mean volume, min_history: 126, inputs: [price_daily], xs: false, sector_rel: false}
   beta_252d: {module: technical, description: OLS covariance beta against SPY daily log returns over 252 aligned sessions, min_history: 200, inputs: [price_daily], xs: true, sector_rel: false}
-  corr_spy_126d: {module: technical, description: Correlation with SPY daily log returns over 126 aligned sessions, min_history: 100, inputs: [price_daily], xs: true, sector_rel: false}
-  dividend_yield_ttm: {module: technical, description: Cash dividends in the last 365 days divided by the visible close, min_history: 1, inputs: [price_daily], xs: true, sector_rel: false}
-  rev_ttm_growth_yoy: {module: fundamental, description: Latest four-quarter revenue divided by the preceding four-quarter revenue minus one, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: false}
-  rev_growth_yoy_q: {module: fundamental, description: Latest fiscal quarter revenue divided by the same quarter one year earlier minus one, min_history: 5, inputs: [edgar_fact], xs: true, sector_rel: false}
+  corr_spy_126d: {module: technical, description: Correlation with SPY daily log returns over 126 aligned sessions, min_history: 100, inputs: [price_daily], xs: false, sector_rel: false}
+  dividend_yield_ttm: {module: technical, description: Cash dividends in the last 365 days divided by the visible close, min_history: 1, inputs: [price_daily], xs: false, sector_rel: false}
+  rev_ttm_growth_yoy: {module: fundamental, description: Latest four-quarter revenue divided by the preceding four-quarter revenue minus one, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: true}
+  rev_growth_yoy_q: {module: fundamental, description: Latest fiscal quarter revenue divided by the same quarter one year earlier minus one, min_history: 5, inputs: [edgar_fact], xs: false, sector_rel: false}
   gross_margin_ttm: {module: fundamental, description: Four-quarter gross profit divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
   op_margin_ttm: {module: fundamental, description: Four-quarter operating income divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  net_margin_ttm: {module: fundamental, description: Four-quarter net income divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  op_margin_chg_yoy: {module: fundamental, description: Latest four-quarter operating margin minus the prior-year four-quarter margin in percentage points, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: true}
-  fcf_ttm_margin: {module: fundamental, description: Four-quarter operating cash flow less positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  capex_intensity: {module: fundamental, description: Four-quarter positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  net_debt_to_ebitda: {module: fundamental, description: Latest debt less cash divided by four-quarter operating income plus depreciation and amortization, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  debt_to_equity: {module: fundamental, description: Latest current and noncurrent debt divided by latest equity, min_history: 1, inputs: [edgar_fact], xs: true, sector_rel: true}
-  interest_coverage: {module: fundamental, description: Four-quarter operating income divided by four-quarter interest expense, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  roe_ttm: {module: fundamental, description: Four-quarter net income divided by latest equity, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  roa_ttm: {module: fundamental, description: Four-quarter net income divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  accruals_ratio: {module: fundamental, description: Four-quarter net income less operating cash flow divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
-  asset_turnover_ttm: {module: fundamental, description: Four-quarter revenue divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: true}
+  net_margin_ttm: {module: fundamental, description: Four-quarter net income divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
+  op_margin_chg_yoy: {module: fundamental, description: Latest four-quarter operating margin minus the prior-year four-quarter margin in percentage points, min_history: 8, inputs: [edgar_fact], xs: false, sector_rel: false}
+  fcf_ttm_margin: {module: fundamental, description: Four-quarter operating cash flow less positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
+  capex_intensity: {module: fundamental, description: Four-quarter positive capex divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
+  net_debt_to_ebitda: {module: fundamental, description: Latest debt less cash divided by four-quarter operating income plus depreciation and amortization, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: false}
+  debt_to_equity: {module: fundamental, description: Latest current and noncurrent debt divided by latest equity, min_history: 1, inputs: [edgar_fact], xs: false, sector_rel: false}
+  interest_coverage: {module: fundamental, description: Four-quarter operating income divided by four-quarter interest expense, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
+  roe_ttm: {module: fundamental, description: Four-quarter net income divided by latest equity, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: false}
+  roa_ttm: {module: fundamental, description: Four-quarter net income divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
+  accruals_ratio: {module: fundamental, description: Four-quarter net income less operating cash flow divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: true, sector_rel: false}
+  asset_turnover_ttm: {module: fundamental, description: Four-quarter revenue divided by latest assets, min_history: 4, inputs: [edgar_fact], xs: false, sector_rel: false}
   days_since_filing: {module: fundamental, description: Calendar days since the latest visible 10-K or 10-Q filing, min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
   earnings_yield: {module: valuation, description: Four-quarter net income divided by split-basis market capitalization, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
-  pe_ttm: {module: valuation, description: Split-basis market capitalization divided by positive four-quarter net income, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  pe_ttm: {module: valuation, description: Split-basis market capitalization divided by positive four-quarter net income, min_history: 4, inputs: [edgar_fact, price_daily], xs: false, sector_rel: false}
   ps_ttm: {module: valuation, description: Split-basis market capitalization divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
   pb: {module: valuation, description: Split-basis market capitalization divided by positive latest equity, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
   fcf_yield: {module: valuation, description: Four-quarter free cash flow divided by split-basis market capitalization, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
-  ev: {module: valuation, description: Split-basis market capitalization plus latest net debt, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
+  ev: {module: valuation, description: Split-basis market capitalization plus latest net debt, min_history: 1, inputs: [edgar_fact, price_daily], xs: false, sector_rel: false}
   ev_to_ebitda_ttm: {module: valuation, description: Enterprise value divided by positive four-quarter EBITDA, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
   ev_to_sales_ttm: {module: valuation, description: Enterprise value divided by four-quarter revenue, min_history: 4, inputs: [edgar_fact, price_daily], xs: true, sector_rel: true}
-  log_market_cap: {module: valuation, description: Natural logarithm of split-basis market capitalization, min_history: 1, inputs: [edgar_fact, price_daily], xs: true, sector_rel: false}
-  dcf_to_mcap: {module: valuation, description: Fixed-rule five-year equity DCF divided by market capitalization, min_history: 8, inputs: [edgar_fact, price_daily, fred_series], xs: true, sector_rel: true}
+  log_market_cap: {module: valuation, description: Natural logarithm of split-basis market capitalization, min_history: 1, inputs: [edgar_fact, price_daily], xs: false, sector_rel: false}
+  dcf_to_mcap: {module: valuation, description: Fixed-rule five-year equity DCF divided by market capitalization, min_history: 8, inputs: [edgar_fact, price_daily, fred_series], xs: false, sector_rel: false}
   dcf_log_ratio: {module: valuation, description: Natural logarithm of fixed-rule DCF divided by market capitalization, min_history: 8, inputs: [edgar_fact, price_daily, fred_series], xs: true, sector_rel: true}
-  dcf_g0: {module: valuation, description: Revenue growth input clipped to configured DCF bounds, min_history: 8, inputs: [edgar_fact], xs: true, sector_rel: false}
-  dcf_r: {module: valuation, description: DGS10 plus clipped SPY beta times the configured equity risk premium, min_history: 200, inputs: [fred_series, price_daily], xs: true, sector_rel: false}
+  dcf_g0: {module: valuation, description: Revenue growth input clipped to configured DCF bounds, min_history: 8, inputs: [edgar_fact], xs: false, sector_rel: false}
+  dcf_r: {module: valuation, description: DGS10 plus clipped SPY beta times the configured equity risk premium, min_history: 200, inputs: [fred_series, price_daily], xs: false, sector_rel: false}
+  dgs3mo: {module: macro, description: Latest visible 3-month Treasury constant-maturity yield (percent), min_history: 1, inputs: [fred_series], series: [DGS3MO]}
+  dgs2: {module: macro, description: Latest visible 2-year Treasury constant-maturity yield (percent), min_history: 1, inputs: [fred_series], series: [DGS2]}
+  dgs10: {module: macro, description: Latest visible 10-year Treasury constant-maturity yield (percent), min_history: 1, inputs: [fred_series], series: [DGS10]}
+  t10y2y: {module: macro, description: Latest visible 10-year minus 2-year Treasury spread (percentage points), min_history: 1, inputs: [fred_series], series: [T10Y2Y]}
+  t10y3m: {module: macro, description: Latest visible 10-year minus 3-month Treasury spread (percentage points), min_history: 1, inputs: [fred_series], series: [T10Y3M]}
+  dff: {module: macro, description: Latest visible effective federal funds rate (percent), min_history: 1, inputs: [fred_series], series: [DFF]}
+  fed_target_mid: {module: macro, description: Midpoint of the visible federal funds target range (DFEDTARU+DFEDTARL)/2 (percent), min_history: 1, inputs: [fred_series], series: [DFEDTARU, DFEDTARL]}
+  dgs10_chg_4w: {module: macro, description: DGS10 change over four calendar weeks (percentage points), min_history: 2, inputs: [fred_series], series: [DGS10]}
+  dgs10_chg_12w: {module: macro, description: DGS10 change over twelve calendar weeks (percentage points), min_history: 2, inputs: [fred_series], series: [DGS10]}
+  dgs2_chg_4w: {module: macro, description: DGS2 change over four calendar weeks (percentage points), min_history: 2, inputs: [fred_series], series: [DGS2]}
+  dgs2_chg_12w: {module: macro, description: DGS2 change over twelve calendar weeks (percentage points), min_history: 2, inputs: [fred_series], series: [DGS2]}
+  mkt_rate_expect_2y_minus_3m: {module: macro, description: DGS2 minus DGS3MO on the same visible date (percentage points), min_history: 1, inputs: [fred_series], series: [DGS2, DGS3MO]}
+  cpi_yoy: {module: macro, description: CPIAUCSL year-over-year change in percent from the vintage visible at as_of, min_history: 13, inputs: [fred_series], series: [CPIAUCSL]}
+  core_cpi_yoy: {module: macro, description: CPILFESL year-over-year change in percent from the vintage visible at as_of, min_history: 13, inputs: [fred_series], series: [CPILFESL]}
+  core_pce_yoy: {module: macro, description: PCEPILFE year-over-year change in percent from the vintage visible at as_of, min_history: 13, inputs: [fred_series], series: [PCEPILFE]}
+  cpi_3m_annualized: {module: macro, description: CPIAUCSL three-month change annualized, in percent, from the visible vintage, min_history: 4, inputs: [fred_series], series: [CPIAUCSL]}
+  t5yie: {module: macro, description: Latest visible 5-year breakeven inflation rate (percent), min_history: 1, inputs: [fred_series], series: [T5YIE]}
+  real_10y_proxy: {module: macro, description: DGS10 minus cpi_yoy (percentage points), min_history: 13, inputs: [fred_series], series: [DGS10, CPIAUCSL]}
+  unrate: {module: macro, description: Latest visible unemployment rate (percent) from the visible vintage, min_history: 1, inputs: [fred_series], series: [UNRATE]}
+  unrate_chg_3m: {module: macro, description: Unemployment rate change over three months (percentage points), visible vintage, min_history: 4, inputs: [fred_series], series: [UNRATE]}
+  payems_3m_avg_chg: {module: macro, description: Average of the last three monthly percent changes of PAYEMS, visible vintage, min_history: 4, inputs: [fred_series], series: [PAYEMS]}
+  icsa_4w_avg: {module: macro, description: Mean of the last four weekly initial claims, visible vintage, min_history: 4, inputs: [fred_series], series: [ICSA]}
+  icsa_yoy: {module: macro, description: Initial claims change versus 52 weeks earlier in percent, visible vintage, min_history: 53, inputs: [fred_series], series: [ICSA]}
+  indpro_yoy: {module: macro, description: Industrial production year-over-year change in percent, visible vintage, min_history: 13, inputs: [fred_series], series: [INDPRO]}
+  gdp_qoq_annualized: {module: macro, description: Real GDP quarter-over-quarter change annualized in percent, visible vintage, min_history: 2, inputs: [fred_series], series: [GDPC1]}
+  cpi_yoy_age_days: {module: macro, description: Days from the available_time of the latest visible CPIAUCSL observation used by cpi_yoy to as_of, min_history: 1, inputs: [fred_series], series: [CPIAUCSL]}
+  core_cpi_yoy_age_days: {module: macro, description: Days from the available_time of the latest visible CPILFESL observation used by core_cpi_yoy to as_of, min_history: 1, inputs: [fred_series], series: [CPILFESL]}
+  core_pce_yoy_age_days: {module: macro, description: Days from the available_time of the latest visible PCEPILFE observation used by core_pce_yoy to as_of, min_history: 1, inputs: [fred_series], series: [PCEPILFE]}
+  cpi_3m_annualized_age_days: {module: macro, description: Days from the available_time of the latest visible CPIAUCSL observation used by cpi_3m_annualized to as_of, min_history: 1, inputs: [fred_series], series: [CPIAUCSL]}
+  real_10y_proxy_age_days: {module: macro, description: Days from the available_time of the latest visible CPIAUCSL observation used by real_10y_proxy to as_of, min_history: 1, inputs: [fred_series], series: [CPIAUCSL]}
+  unrate_age_days: {module: macro, description: Days from the available_time of the latest visible UNRATE observation used by unrate to as_of, min_history: 1, inputs: [fred_series], series: [UNRATE]}
+  unrate_chg_3m_age_days: {module: macro, description: Days from the available_time of the latest visible UNRATE observation used by unrate_chg_3m to as_of, min_history: 1, inputs: [fred_series], series: [UNRATE]}
+  payems_3m_avg_chg_age_days: {module: macro, description: Days from the available_time of the latest visible PAYEMS observation used by payems_3m_avg_chg to as_of, min_history: 1, inputs: [fred_series], series: [PAYEMS]}
+  icsa_4w_avg_age_days: {module: macro, description: Days from the available_time of the latest visible ICSA observation used by icsa_4w_avg to as_of, min_history: 1, inputs: [fred_series], series: [ICSA]}
+  icsa_yoy_age_days: {module: macro, description: Days from the available_time of the latest visible ICSA observation used by icsa_yoy to as_of, min_history: 1, inputs: [fred_series], series: [ICSA]}
+  indpro_yoy_age_days: {module: macro, description: Days from the available_time of the latest visible INDPRO observation used by indpro_yoy to as_of, min_history: 1, inputs: [fred_series], series: [INDPRO]}
+  gdp_qoq_annualized_age_days: {module: macro, description: Days from the available_time of the latest visible GDPC1 observation used by gdp_qoq_annualized to as_of, min_history: 1, inputs: [fred_series], series: [GDPC1]}
+  vix: {module: macro, description: Latest visible CBOE VIX close, min_history: 1, inputs: [fred_series], series: [VIXCLS]}
+  vix_chg_4w: {module: macro, description: VIX change over four calendar weeks (index points), min_history: 2, inputs: [fred_series], series: [VIXCLS]}
+  vix_pctile_252d: {module: macro, description: Percentile rank (0..1) of the latest VIX within the last 252 visible observations, min_history: 252, inputs: [fred_series], series: [VIXCLS]}
+  hy_spread: {module: macro, description: Latest visible ICE BofA US high-yield option-adjusted spread (percentage points), min_history: 1, inputs: [fred_series], series: [BAMLH0A0HYM2]}
+  hy_spread_chg_4w: {module: macro, description: High-yield spread change over four calendar weeks (percentage points), min_history: 2, inputs: [fred_series], series: [BAMLH0A0HYM2]}
+  dollar_chg_12w: {module: macro, description: Broad dollar index percent change over twelve calendar weeks, min_history: 2, inputs: [fred_series], series: [DTWEXBGS]}
+  wti_chg_12w: {module: macro, description: WTI crude price percent change over twelve calendar weeks, min_history: 2, inputs: [fred_series], series: [DCOILWTICO]}
+  brent_chg_12w: {module: macro, description: Brent crude price percent change over twelve calendar weeks, min_history: 2, inputs: [fred_series], series: [DCOILBRENTEU]}
+  usepu_4w_mean: {module: macro, description: Mean of USEPUINDXD over the last 28 days of visible observations, min_history: 23, inputs: [fred_series], series: [USEPUINDXD]}
+  usepu_ratio_52w: {module: macro, description: USEPUINDXD 28-day mean divided by its 364-day mean, min_history: 292, inputs: [fred_series], series: [USEPUINDXD]}
+  wlemu_4w_mean: {module: macro, description: Mean of WLEMUINDXD over the last 28 days of visible observations, min_history: 23, inputs: [fred_series], series: [WLEMUINDXD]}
+  wlemu_ratio_52w: {module: macro, description: WLEMUINDXD 28-day mean divided by its 364-day mean, min_history: 292, inputs: [fred_series], series: [WLEMUINDXD]}
+  spf_tbill_chg_1q: {module: fed, description: Latest visible SPF mean TBILL forecast for next quarter minus current quarter (percentage points), min_history: 1, inputs: [spf_mean_level]}
+  spf_tbond_chg_1q: {module: fed, description: Latest visible SPF mean TBOND forecast for next quarter minus current quarter (percentage points), min_history: 1, inputs: [spf_mean_level]}
+  spf_unemp_chg_1q: {module: fed, description: Latest visible SPF mean UNEMP forecast for next quarter minus current quarter (percentage points), min_history: 1, inputs: [spf_mean_level]}
+  spf_rgdp_growth_next_q_annualized: {module: fed, description: Latest visible SPF RGDP level forecasts ((next/current)^4 - 1) in percent, min_history: 1, inputs: [spf_mean_level]}
+  spf_tbill_fwd_minus_spot: {module: fed, description: Latest visible SPF next-quarter TBILL forecast minus DGS3MO at as_of (percentage points), min_history: 1, inputs: [spf_mean_level, fred_series]}
+  spf_survey_age_days: {module: fed, description: Days from the latest visible SPF survey release to as_of, min_history: 1, inputs: [spf_mean_level]}
+  sep_ff_cur_year_minus_now: {module: fed, description: SEP median fed funds projection for the as_of calendar year minus fed_target_mid (percentage points), min_history: 1, inputs: [fred_series], series: [FEDTARMD, DFEDTARU, DFEDTARL]}
+  sep_ff_next_year_minus_now: {module: fed, description: SEP median fed funds projection for the next calendar year minus fed_target_mid (percentage points), min_history: 1, inputs: [fred_series], series: [FEDTARMD, DFEDTARU, DFEDTARL]}
+  sep_ff_longrun: {module: fed, description: Latest visible SEP longer-run median fed funds projection (percent), min_history: 1, inputs: [fred_series], series: [FEDTARMDLR]}
+  sep_age_days: {module: fed, description: Days from the newest available_time among visible SEP rows to as_of, min_history: 1, inputs: [fred_series], series: [FEDTARMD, FEDTARMDLR, FEDTARCTM, FEDTARCTMLR]}
+  spy_ret_4w: {module: market, description: SPY adjusted-close return over four calendar weeks, min_history: 21, inputs: [price_daily]}
+  spy_ret_12w: {module: market, description: SPY adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily]}
+  spy_ret_26w: {module: market, description: SPY adjusted-close return over twenty-six calendar weeks, min_history: 127, inputs: [price_daily]}
+  spy_vol_21d: {module: market, description: SPY annualized standard deviation of daily log returns over 21 trading days, min_history: 22, inputs: [price_daily]}
+  spy_drawdown_252d: {module: market, description: SPY adjusted close divided by its 252-day maximum minus one, min_history: 252, inputs: [price_daily]}
+  spy_sma200_ratio: {module: market, description: SPY adjusted close divided by its 200-day mean minus one, min_history: 200, inputs: [price_daily]}
+  qqq_minus_spy_ret_12w: {module: market, description: QQQ minus SPY adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily]}
+  rel_spy_ret_4w: {module: technical_rel, description: Ticker minus SPY adjusted-close return over 4 calendar weeks, min_history: 21, inputs: [price_daily]}
+  rel_spy_ret_12w: {module: technical_rel, description: Ticker minus SPY adjusted-close return over 12 calendar weeks, min_history: 63, inputs: [price_daily]}
+  rel_spy_ret_26w: {module: technical_rel, description: Ticker minus SPY adjusted-close return over 26 calendar weeks, min_history: 127, inputs: [price_daily]}
+  rel_spy_ret_52w: {module: technical_rel, description: Ticker minus SPY adjusted-close return over 52 calendar weeks, min_history: 253, inputs: [price_daily]}
+  sector_etf_ret_12w: {module: technical_rel, description: Configured sector ETF adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily]}
+  sector_etf_minus_spy_ret_12w: {module: technical_rel, description: Sector ETF minus SPY adjusted-close return over twelve calendar weeks, min_history: 63, inputs: [price_daily]}
+  rel_sector_ret_4w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 4 calendar weeks, min_history: 21, inputs: [price_daily]}
+  rel_sector_ret_12w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 12 calendar weeks, min_history: 63, inputs: [price_daily]}
+  rel_sector_ret_26w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 26 calendar weeks, min_history: 127, inputs: [price_daily]}

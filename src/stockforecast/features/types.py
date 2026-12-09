@@ -15,6 +15,19 @@ class FeatureSpec:
     inputs: tuple[str, ...]
     xs: bool
     sector_rel: bool
+    series: tuple[str, ...] = ()
+    base_feature: str | None = None
+
+    @property
+    def is_global(self) -> bool:
+        return self.module in GLOBAL_MODULES
+
+
+GLOBAL_MODULES = frozenset({"macro", "fed", "market"})
+TICKER_MODULES = frozenset({"technical", "fundamental", "valuation", "technical_rel"})
+XS_MODULE = "xs"
+ALL_MODULES = GLOBAL_MODULES | TICKER_MODULES | {XS_MODULE}
+GLOBAL_TICKER = "*"
 
 
 @dataclass
@@ -33,4 +46,12 @@ class FeatureValue:
         return cls(None, "MISSING", reason=reason, details=details)
 
 
-__all__ = ["FeatureSpec", "FeatureValue"]
+__all__ = [
+    "ALL_MODULES",
+    "GLOBAL_MODULES",
+    "GLOBAL_TICKER",
+    "TICKER_MODULES",
+    "XS_MODULE",
+    "FeatureSpec",
+    "FeatureValue",
+]

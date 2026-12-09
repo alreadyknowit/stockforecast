@@ -26,14 +26,26 @@ from stockforecast.calendar_utils import (
     trading_days,
     weekly_grid,
 )
+from stockforecast.features.cross_section import compute_cross_section
 from stockforecast.features.fundamental import compute_fundamentals
+from stockforecast.features.macro import fred_series_titles
 from stockforecast.features.registry import feature_registry, load_feature_config
 from stockforecast.features.service import (
     FeatureService,
+    global_rows_for_storage,
     quarter_rows_for_storage,
     rows_for_storage,
+    xs_rows_for_storage,
 )
 from stockforecast.features.technical import price_frame
+from stockforecast.features.types import (
+    ALL_MODULES,
+    GLOBAL_MODULES,
+    GLOBAL_TICKER,
+    TICKER_MODULES,
+    XS_MODULE,
+    FeatureValue,
+)
 from stockforecast.features.valuation import market_cap_details
 from stockforecast.ingest.edgar import (
     FACT_DATASET,
@@ -1205,18 +1217,28 @@ def report_availability(
         typer.echo(f"  {family}: {count}")
 
 
-def _feature_modules(value: str | None, registry: dict[str, object]) -> set[str]:
-    allowed = {"technical", "fundamental", "valuation"}
+BUILD_MODULES = sorted(TICKER_MODULES | GLOBAL_MODULES)
+XS_BASE_MODULES = ("fundamental", "technical", "valuation")
+
+
+def _feature_modules(value: str | None, allowed: set[str] | frozenset[str]) -> set[str]:
     if value is None or not value.strip():
-        return allowed
+        return set(allowed)
     selected = {item.strip().lower() for item in value.split(",") if item.strip()}
-    unknown = sorted(selected - allowed)
+    unknown = sorted(selected - set(allowed))
     if unknown or not selected:
         raise typer.BadParameter(
-            "modules must be a comma-separated selection of technical,fundamental,valuation"
+            f"modules must be a comma-separated selection of {','.join(sorted(allowed))}"
         )
-    _ = registry
     return selected
+
+
+def _check_module_filter(module: str | None) -> str | None:
+    if module is None:
+        return None
+    if module.lower() not in ALL_MODULES:
+        raise typer.BadParameter(f"module must be one of {', '.join(sorted(ALL_MODULES))}")
+    return module.lower()
 
 
 def _configured_feature_tickers(config: object, tickers: str | None) -> list[object]:
@@ -1233,26 +1255,72 @@ def _configured_feature_tickers(config: object, tickers: str | None) -> list[obj
     return [item for item in configured if wanted is None or item.ticker.upper() in wanted]
 
 
+def _store_dir_or_fail(resolved: object) -> Path:
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    return data_dir
+
+
 @features_app.command("list")
 def features_list(
     module: str | None = typer.Option(None, "--module", help="Filter by module."),
 ) -> None:
-    """Print the configured feature registry."""
+    """Print the configured feature registry (FRED titles come from stored fred_meta)."""
+    module = _check_module_filter(module)
     config = load_feature_config()
     registry = feature_registry(config)
-    selected = [
-        spec for spec in registry.values()
-        if module is None or spec.module == module.lower()
-    ]
-    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
-        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    selected = [spec for spec in registry.values() if module is None or spec.module == module]
+    titles: dict[str, str | None] = {}
+    wanted_series = sorted({series for spec in selected for series in spec.series})
+    data_dir = Path(load_settings().settings.data_dir)
+    if wanted_series and (data_dir / "store.duckdb").is_file():
+        with Store(data_dir, read_only=True) as store:
+            titles = fred_series_titles(store, wanted_series)
     typer.echo("name | module | min_history | inputs | xs | sector_rel | description")
     for spec in selected:
+        description = spec.description
+        if spec.series:
+            labels = [
+                f"{series}: {titles.get(series) or 'title not stored'}" for series in spec.series
+            ]
+            description += f" [FRED {'; '.join(labels)}]"
         typer.echo(
             f"{spec.name} | {spec.module} | {spec.min_history} | "
-            f"{','.join(spec.inputs)} | {spec.xs} | {spec.sector_rel} | {spec.description}"
+            f"{','.join(spec.inputs)} | {spec.xs} | {spec.sector_rel} | {description}"
         )
     typer.echo(f"Total: {len(selected)} feature(s)")
+
+
+def _count_rows(
+    label: str,
+    rows: list[dict[str, object]],
+    ok_counts: Counter[str],
+    missing_counts: Counter[str],
+    reasons: dict[str, Counter[str]],
+) -> None:
+    for row in rows:
+        if row["status"] == "OK":
+            ok_counts[label] += 1
+        else:
+            missing_counts[label] += 1
+            reasons.setdefault(label, Counter())[
+                str(row["reason"] or "unspecified missing reason")
+            ] += 1
+
+
+def _print_counts(
+    labels: list[str],
+    ok_counts: Counter[str],
+    missing_counts: Counter[str],
+    reasons: dict[str, Counter[str]],
+) -> None:
+    for label in labels:
+        typer.echo(f"{label}: OK={ok_counts[label]} MISSING={missing_counts[label]}")
+        if reasons.get(label):
+            typer.echo("  top missing reasons:")
+            for reason, count in reasons[label].most_common(5):
+                typer.echo(f"    {count}: {reason}")
 
 
 @features_app.command("build")
@@ -1260,19 +1328,26 @@ def features_build(
     tickers: str | None = typer.Option(
         None, "--tickers", help="Comma-separated configured tickers."
     ),
-    modules: str | None = typer.Option(None, "--modules", help="Comma-separated feature modules."),
+    modules: str | None = typer.Option(
+        None, "--modules", help=f"Comma-separated feature modules ({','.join(BUILD_MODULES)})."
+    ),
     as_of: str | None = typer.Option(
         None, "--as-of", help="One YYYY-MM-DD or UTC timestamp cutoff."
     ),
     include_warmup: bool = typer.Option(False, "--include-warmup"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
-    """Build and persist feature values on the configured weekly grid."""
+    """Build and persist feature values on the configured weekly grid.
+
+    Global modules (macro, fed, market) are computed once per as_of and stored
+    under ticker '*'; per-ticker modules are computed for each selected ticker.
+    """
     resolved = load_settings()
-    registry = feature_registry(load_feature_config())
-    selected_modules = _feature_modules(modules, registry)
-    selected_tickers = _configured_feature_tickers(resolved, tickers)
-    if not selected_tickers:
+    selected_modules = _feature_modules(modules, set(BUILD_MODULES))
+    global_modules = selected_modules & GLOBAL_MODULES
+    ticker_modules = selected_modules & TICKER_MODULES
+    selected_tickers = _configured_feature_tickers(resolved, tickers) if ticker_modules else []
+    if ticker_modules and not selected_tickers:
         raise typer.BadParameter("no configured tickers selected")
     if as_of is not None:
         try:
@@ -1300,27 +1375,37 @@ def features_build(
     with open_store as store:
         run_id = "dry-run" if dry_run else store.begin_run("features build")
         service = FeatureService(store)
+        if global_modules:
+            if not service.spf_mapping.usable and "fed" in global_modules:
+                typer.echo(f"NOTE: {service.spf_mapping.skip_reason}")
+            if not dry_run:
+                store.connection.execute("BEGIN TRANSACTION")
+            for grid_date, cutoff in grid:
+                global_rows = global_rows_for_storage(
+                    grid_date, service.compute_global(cutoff), global_modules, run_id
+                )
+                row_count += len(global_rows)
+                _count_rows("GLOBAL", global_rows, ok_counts, missing_counts, reasons)
+                if not dry_run:
+                    store.replace_feature_values(GLOBAL_TICKER, cutoff, global_rows)
+            if not dry_run:
+                store.connection.execute("COMMIT")
         for ticker_config in selected_tickers:
             ticker = ticker_config.ticker.upper()
             if not dry_run:
                 store.connection.execute("BEGIN TRANSACTION")
             for grid_date, cutoff in grid:
-                computation = service.compute(ticker, cutoff, ticker_config.sector)
+                computation = service.compute(
+                    ticker, cutoff, ticker_config.sector, sector_etf=ticker_config.sector_etf
+                )
                 feature_rows = rows_for_storage(
-                    ticker, grid_date, cutoff, computation, selected_modules, run_id
+                    ticker, grid_date, cutoff, computation, ticker_modules, run_id
                 )
                 row_count += len(feature_rows)
-                for row in feature_rows:
-                    if row["status"] == "OK":
-                        ok_counts[ticker] += 1
-                    else:
-                        missing_counts[ticker] += 1
-                        reasons.setdefault(ticker, Counter())[
-                            row["reason"] or "unspecified missing reason"
-                        ] += 1
+                _count_rows(ticker, feature_rows, ok_counts, missing_counts, reasons)
                 if not dry_run:
                     store.replace_feature_values(ticker, cutoff, feature_rows)
-                    if selected_modules & {"fundamental", "valuation"}:
+                    if ticker_modules & {"fundamental", "valuation"}:
                         store.replace_quarterly_flows(
                             ticker,
                             grid_date,
@@ -1337,19 +1422,105 @@ def features_build(
         f"Grid dates: {len(grid)}; tickers: {len(selected_tickers)}; "
         f"modules: {','.join(sorted(selected_modules))}; rows: {row_count}"
     )
-    for ticker_config in selected_tickers:
-        ticker = ticker_config.ticker.upper()
-        typer.echo(
-            f"{ticker}: OK={ok_counts[ticker]} MISSING={missing_counts[ticker]}"
-        )
-        if reasons.get(ticker):
-            typer.echo("  top missing reasons:")
-            for reason, count in reasons[ticker].most_common(5):
-                typer.echo(f"    {count}: {reason}")
+    labels = (["GLOBAL"] if global_modules else []) + [
+        item.ticker.upper() for item in selected_tickers
+    ]
+    _print_counts(labels, ok_counts, missing_counts, reasons)
     if dry_run:
         typer.echo("Dry run: no derived rows were written.")
     else:
         typer.echo(f"Feature values written to {data_dir / 'store.duckdb'}")
+
+
+@features_app.command("build-xs")
+def features_build_xs(
+    modules: str | None = typer.Option(
+        None,
+        "--modules",
+        help="Base modules whose xs-flagged features are ranked (technical,fundamental,valuation).",
+    ),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Build cross-sectional ranks and sector differences from stored same-date values."""
+    resolved = load_settings()
+    base_modules = _feature_modules(modules, set(XS_BASE_MODULES))
+    data_dir = _store_dir_or_fail(resolved)
+    configured = resolved.tickers
+    sectors = {item.ticker.upper(): item.sector for item in configured}
+    open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
+    with open_store as store:
+        service = FeatureService(store)
+        registry = service.registry
+        base_features = sorted(
+            spec.base_feature
+            for spec in registry.values()
+            if spec.module == XS_MODULE
+            and spec.base_feature
+            and registry[spec.base_feature].module in base_modules
+        )
+        stored = store.read_feature_values()
+        stored = stored.loc[
+            stored["ticker"].isin(list(sectors)) & stored["feature"].isin(base_features)
+        ]
+        if stored.empty:
+            typer.echo("No stored base feature values; run `features build` first.")
+            return
+        run_id = "dry-run" if dry_run else store.begin_run("features build-xs")
+        ok_counts: Counter[str] = Counter()
+        missing_counts: Counter[str] = Counter()
+        reasons: dict[str, Counter[str]] = {}
+        universe: dict[str, list[int]] = {}
+        row_count = 0
+        if not dry_run:
+            store.connection.execute("BEGIN TRANSACTION")
+        for as_of_value, group in stored.groupby("as_of", sort=True):
+            cutoff = pd.Timestamp(as_of_value).to_pydatetime().replace(tzinfo=timezone.utc)
+            grid_date = pd.Timestamp(group["grid_date"].iloc[0]).date()
+            base: dict[str, dict[str, tuple[float | None, str | None]]] = {
+                ticker: {} for ticker in sectors
+            }
+            for row in group.itertuples(index=False):
+                value = None if pd.isna(row.value) else float(row.value)
+                base[str(row.ticker)][str(row.feature)] = (value, row.reason)
+            base = {ticker: values for ticker, values in base.items() if values}
+            xs = compute_cross_section(
+                base, sectors, service.settings, registry, base_modules
+            )
+            for ticker, values in xs.items():
+                rows = xs_rows_for_storage(grid_date, values, run_id)
+                row_count += len(rows)
+                _count_rows(ticker, rows, ok_counts, missing_counts, reasons)
+                for name, value in values.items():
+                    if name.startswith("xs_rank__") and "universe_size" in value.details:
+                        universe.setdefault(name, []).append(int(value.details["universe_size"]))
+                if not dry_run:
+                    store.replace_feature_values(ticker, cutoff, rows)
+        if not dry_run:
+            store.connection.execute("COMMIT")
+            store.end_run(run_id, f"xs_rows={row_count}")
+    typer.echo(
+        f"As-of dates: {stored['as_of'].nunique()}; tickers: {stored['ticker'].nunique()}; "
+        f"base modules: {','.join(sorted(base_modules))}; xs rows: {row_count}"
+    )
+    typer.echo(
+        f"min_universe={service.settings['xs']['min_universe']} "
+        f"min_sector_size={service.settings['xs']['min_sector_size']}"
+    )
+    if universe:
+        typer.echo("Rank universe size (tickers with a valid value) per feature, min..max:")
+        for name in sorted(universe):
+            typer.echo(f"  {name}: {min(universe[name])}..{max(universe[name])}")
+    labels = sorted(ok_counts.keys() | missing_counts.keys())
+    _print_counts(labels, ok_counts, missing_counts, reasons)
+    if dry_run:
+        typer.echo("Dry run: no derived rows were written.")
+    else:
+        typer.echo(f"Cross-sectional values written to {data_dir / 'store.duckdb'}")
+
+
+def _feature_matrix(values: pd.DataFrame) -> pd.DataFrame:
+    matrix = values.pivot(index="as_of", columns="feature", values="value").sort_index()
+    return matrix
 
 
 @features_app.command("show")
@@ -1358,19 +1529,26 @@ def features_show(
     feature_date: str | None = typer.Option(None, "--date", help="Grid date YYYY-MM-DD."),
     last: int | None = typer.Option(None, "--last", min=1, help="Show the latest N grid dates."),
     module: str | None = typer.Option(None, "--module"),
+    with_global: bool = typer.Option(
+        False, "--with-global", help="Append the global (ticker '*') columns by as_of."
+    ),
     csv_path: Path | None = typer.Option(None, "--csv", help="Write the matrix to CSV."),
 ) -> None:
-    """Print a feature-by-date matrix for one ticker."""
-    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
-        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    """Print stored features for one ticker (or GLOBAL) as a feature-by-date table."""
+    module = _check_module_filter(module)
+    symbol = GLOBAL_TICKER if ticker.upper() in {"GLOBAL", GLOBAL_TICKER} else ticker.upper()
     resolved = load_settings()
-    data_dir = Path(resolved.settings.data_dir)
-    if not (data_dir / "store.duckdb").is_file():
-        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    data_dir = _store_dir_or_fail(resolved)
     with Store(data_dir, read_only=True) as store:
-        values = store.read_feature_values(ticker=ticker, module=module.lower() if module else None)
+        values = store.read_feature_values(ticker=symbol, module=module)
+        global_values = (
+            store.read_feature_values(ticker=GLOBAL_TICKER)
+            if with_global and symbol != GLOBAL_TICKER
+            else pd.DataFrame()
+        )
+    label = "GLOBAL" if symbol == GLOBAL_TICKER else symbol
     if values.empty:
-        typer.echo(f"No feature values stored for {ticker.upper()}.")
+        typer.echo(f"No feature values stored for {label}.")
         return
     if feature_date is not None:
         try:
@@ -1380,21 +1558,29 @@ def features_show(
         values = values.loc[pd.to_datetime(values["grid_date"]).dt.date == wanted]
     else:
         dates = sorted({pd.Timestamp(value).date() for value in values["grid_date"]})
-        if last is not None:
-            dates = dates[-last:]
-        else:
-            dates = dates[-1:]
+        dates = dates[-last:] if last is not None else dates[-1:]
         values = values.loc[pd.to_datetime(values["grid_date"]).dt.date.isin(dates)]
     if values.empty:
         typer.echo("No feature values match the requested dates.")
         return
-    matrix = values.pivot(index="grid_date", columns="feature", values="value").sort_index()
-    matrix.index = pd.to_datetime(matrix.index).date
+    matrix = _feature_matrix(values)
+    if with_global and symbol != GLOBAL_TICKER:
+        if global_values.empty:
+            typer.echo("NOTE: no global (ticker '*') feature values stored.")
+        else:
+            global_matrix = _feature_matrix(
+                global_values.loc[global_values["as_of"].isin(matrix.index)]
+            )
+            matrix = matrix.join(global_matrix, how="left")
+    grid_dates = values.drop_duplicates("as_of").set_index("as_of")["grid_date"]
+    matrix.index = [pd.Timestamp(grid_dates[item]).date() for item in matrix.index]
     matrix.index.name = "grid_date"
     if csv_path is not None:
         matrix.to_csv(csv_path, na_rep="NA")
         typer.echo(f"CSV written: {csv_path}")
-    typer.echo(matrix.to_string(na_rep="NA"))
+    typer.echo(f"Ticker: {label}; features: {matrix.shape[1]}; dates: {matrix.shape[0]}")
+    with pd.option_context("display.max_rows", None, "display.width", 200):
+        typer.echo(matrix.T.to_string(na_rep="NA"))
 
 
 @features_app.command("coverage")
@@ -1402,29 +1588,22 @@ def features_coverage(
     tickers: str | None = typer.Option(None, "--tickers"),
     module: str | None = typer.Option(None, "--module"),
 ) -> None:
-    """Summarize stored OK and MISSING feature rows."""
-    if module is not None and module.lower() not in {"technical", "fundamental", "valuation"}:
-        raise typer.BadParameter("module must be technical, fundamental, or valuation")
+    """Summarize stored OK and MISSING feature rows (global rows included)."""
+    module = _check_module_filter(module)
     resolved = load_settings()
     selected = _configured_feature_tickers(resolved, tickers)
-    data_dir = Path(resolved.settings.data_dir)
-    if not (data_dir / "store.duckdb").is_file():
-        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    data_dir = _store_dir_or_fail(resolved)
     frames = []
     with Store(data_dir, read_only=True) as store:
-        for ticker_config in selected:
-            frames.append(
-                store.read_feature_values(
-                    ticker=ticker_config.ticker,
-                    module=module.lower() if module else None,
-                )
-            )
+        for symbol in [GLOBAL_TICKER, *(item.ticker for item in selected)]:
+            frames.append(store.read_feature_values(ticker=symbol, module=module))
+    frames = [frame for frame in frames if not frame.empty]
     values = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     if values.empty:
         typer.echo("No stored feature values match these filters.")
         return
-    typer.echo("feature | OK | MISSING | first_date_OK | common_missing_reason")
-    for feature, group in values.groupby("feature", sort=True):
+    typer.echo("feature | module | OK | MISSING | first_date_OK | common_missing_reason")
+    for (feature_module, feature), group in values.groupby(["module", "feature"], sort=True):
         ok = group.loc[group["status"] == "OK"]
         missing = group.loc[group["status"] == "MISSING"]
         first_ok = (
@@ -1435,8 +1614,27 @@ def features_coverage(
             if not missing.empty and not missing["reason"].dropna().empty else "NA"
         )
         typer.echo(
-            f"{feature} | {len(ok)} | {len(missing)} | {first_ok} | {common_reason}"
+            f"{feature} | {feature_module} | {len(ok)} | {len(missing)} | {first_ok} | "
+            f"{common_reason}"
         )
+
+
+def _ticker_config_or_fail(resolved: object, ticker: str) -> object:
+    ticker_config = next(
+        (item for item in resolved.tickers if item.ticker.upper() == ticker.upper()), None
+    )
+    if ticker_config is None:
+        raise typer.BadParameter(f"{ticker.upper()} is not in configs/tickers.yaml")
+    return ticker_config
+
+
+def _all_values(
+    service: FeatureService, ticker_config: object, tickers: list[object], cutoff: datetime
+) -> dict[str, FeatureValue]:
+    """Every registered feature for one ticker: its own, the global ones, and xs."""
+    symbol = ticker_config.ticker.upper()
+    base, xs = service.compute_cross_section(cutoff, tickers)
+    return {**base[symbol], **service.compute_global(cutoff).values, **xs[symbol]}
 
 
 @features_app.command("explain")
@@ -1457,23 +1655,27 @@ def features_explain(
     except ValueError as error:
         raise typer.BadParameter(str(error), param_hint="--date") from error
     resolved = load_settings()
-    ticker_config = next(
-        (item for item in resolved.tickers if item.ticker.upper() == ticker.upper()), None
-    )
-    if ticker_config is None:
-        raise typer.BadParameter(f"{ticker.upper()} is not in configs/tickers.yaml")
-    data_dir = Path(resolved.settings.data_dir)
-    if not (data_dir / "store.duckdb").is_file():
-        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    ticker_config = _ticker_config_or_fail(resolved, ticker)
+    data_dir = _store_dir_or_fail(resolved)
+    spec = registry[feature]
     with Store(data_dir, read_only=True) as store:
-        computation = FeatureService(store).compute(
-            ticker.upper(), cutoff, ticker_config.sector
-        )
-    value = computation.values[feature]
-    typer.echo(f"Ticker: {ticker.upper()}")
+        service = FeatureService(store)
+        if spec.is_global:
+            value = service.compute_global(cutoff).values[feature]
+        elif spec.module == XS_MODULE:
+            _, xs = service.compute_cross_section(cutoff, list(resolved.tickers))
+            value = xs[ticker_config.ticker.upper()][feature]
+        else:
+            value = service.compute(
+                ticker_config.ticker.upper(),
+                cutoff,
+                ticker_config.sector,
+                sector_etf=ticker_config.sector_etf,
+            ).values[feature]
+    typer.echo(f"Ticker: {'* (global feature)' if spec.is_global else ticker.upper()}")
     typer.echo(f"As of: {cutoff.isoformat()}")
-    typer.echo(f"Feature: {feature} ({registry[feature].module})")
-    typer.echo(f"Description: {registry[feature].description}")
+    typer.echo(f"Feature: {feature} ({spec.module})")
+    typer.echo(f"Description: {spec.description}")
     typer.echo(f"Status: {value.status}")
     typer.echo(f"Value: {value.value if value.value is not None else 'NA'}")
     if value.reason:
@@ -1488,25 +1690,22 @@ def features_leak_check(
     ticker: str,
     feature_date: str = typer.Option(..., "--date", help="As-of date or timestamp."),
 ) -> None:
-    """Poison future rows in a temporary store copy and compare every feature."""
+    """Poison future rows in a temporary store copy and compare every feature.
+
+    Covers the ticker's own features, the global features, and the
+    cross-sectional features (recomputed over all configured tickers).
+    """
     resolved = load_settings()
-    ticker_config = next(
-        (item for item in resolved.tickers if item.ticker.upper() == ticker.upper()), None
-    )
-    if ticker_config is None:
-        raise typer.BadParameter(f"{ticker.upper()} is not in configs/tickers.yaml")
+    ticker_config = _ticker_config_or_fail(resolved, ticker)
     try:
         cutoff = parse_as_of(feature_date)
     except ValueError as error:
         raise typer.BadParameter(str(error), param_hint="--date") from error
-    data_dir = Path(resolved.settings.data_dir)
+    data_dir = _store_dir_or_fail(resolved)
     database = data_dir / "store.duckdb"
-    if not database.is_file():
-        raise typer.BadParameter(f"no stored data found at {database}")
+    tickers = list(resolved.tickers)
     with Store(data_dir, read_only=True) as store:
-        original = FeatureService(store).compute(
-            ticker.upper(), cutoff, ticker_config.sector
-        ).values
+        original = _all_values(FeatureService(store), ticker_config, tickers, cutoff)
     with tempfile.TemporaryDirectory(prefix="stockforecast-leak-check-") as temporary:
         copy_dir = Path(temporary)
         shutil.copy2(database, copy_dir / "store.duckdb")
@@ -1516,9 +1715,7 @@ def features_leak_check(
         with Store(copy_dir) as poisoned_store:
             poison = poisoned_store.poison_observations_after(cutoff)
         with Store(copy_dir, read_only=True) as store:
-            poisoned = FeatureService(store).compute(
-                ticker.upper(), cutoff, ticker_config.sector
-            ).values
+            poisoned = _all_values(FeatureService(store), ticker_config, tickers, cutoff)
     differences = []
     for name in sorted(original):
         left, right = original[name], poisoned[name]
@@ -1531,13 +1728,19 @@ def features_leak_check(
             )
         if not same:
             differences.append(name)
+    registry = feature_registry(load_feature_config())
+    by_module = Counter(registry[name].module for name in original)
     typer.echo(f"Temporary copy: {copy_dir} (deleted)")
     typer.echo(f"Future observation rows poisoned: {poison['poisoned_rows']}")
     typer.echo(
         f"Future splits poisoned: {poison['future_splits']} "
         f"(older price rows rescaled to match: {poison['rescaled_price_rows']})"
     )
-    typer.echo(f"Features compared: {len(original)}")
+    typer.echo(
+        f"Features compared: {len(original)} ("
+        + ", ".join(f"{module}={count}" for module, count in sorted(by_module.items()))
+        + f"; xs universe: {len(tickers)} configured tickers)"
+    )
     typer.echo(f"Differences: {differences}")
 
 

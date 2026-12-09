@@ -45,3 +45,53 @@ prices for later dividends, so ratios between two dates both on or before the
 cutoff remain invariant. Valuation reconstructs market capitalization on the
 actual share basis by undoing split rescaling in the stored close and scaling
 filing share counts only for splits already effective by the cutoff.
+
+## Global, Fed-expectation, market, and cross-sectional features
+
+Global features are identical for every ticker at an as-of cutoff. They are
+computed once per as-of and stored in `feature_values` with `ticker='*'`
+(modules `macro`, `fed`, `market`); `features show TICKER --with-global` joins
+them to a ticker by `as_of`.
+
+- **Macro** (`macro`): only series from `configs/macro_series.yaml`, read
+  through the as-of layer. Revised series (CPI, core CPI, core PCE, UNRATE,
+  PAYEMS, INDPRO, GDPC1, ICSA) use the latest vintage of each observation that
+  was visible at the as-of date, never today's revised value. Growth rates are
+  in percent; rate changes are in percentage points. A value is NULL with
+  reason `stale: age X d > max Y d` when the age (as-of minus the
+  `available_time` of the latest visible observation) exceeds the per-series
+  limit in `configs/features.yaml` (`macro.max_age_days_by_frequency`: daily 7,
+  weekly 14, monthly 75, quarterly 150; `macro.max_age_days` overrides one
+  series). Features built on slow series also emit `<feature>_age_days`. When
+  no observation exists, the reason quotes the coverage ledger (for example the
+  BAMLH0A0HYM2 history that starts on 2023-12-05). `features list` prints the
+  FRED title stored in `fred_meta` for every input series.
+- **Fed expectations** (`fed`): SEP features use FEDTARMD for the as-of
+  calendar year and the next one (event_time `Y-01-01`), each with its own
+  latest visible vintage; `sep_age_days` is the age of the newest visible SEP
+  row. SPF features use only the latest visible survey, and only if
+  `docs/spf_columns.md` documents the suffixes for quarters `t` and `t+1`. If the
+  document is missing or marked UNVERIFIED, the SPF features are NULL with an
+  `SPF skipped:` reason and only SEP and market-implied features are computed.
+- **Market** (`market`, global) uses SPY and QQQ adjusted-close ratios;
+  **`technical_rel`** (per ticker) compares a ticker with SPY and with the
+  `sector_etf` from `configs/tickers.yaml`.
+
+### Cross-sectional layer (`xs`)
+
+`stockforecast features build-xs` runs after `features build`. It reads stored
+values only and uses only same-date values: for every feature flagged `xs` it
+stores `xs_rank__<feature>` (percentile rank 0..1, ties averaged, among the
+tickers with a valid value at that as-of; NULL with `universe too small` when
+fewer than `xs.min_universe`, default 20, tickers have one), and for every
+feature flagged `sector_rel` it stores `xs_sector_diff__<feature>` (value minus
+the same sector's median; NULL when the sector has fewer than
+`xs.min_sector_size`, default 4, valid tickers).
+
+- `xs` flag: ret_4w, ret_12w, ret_52w, mom_12_1, vol_63d, beta_252d, rsi_14,
+  earnings_yield, fcf_yield, ev_to_ebitda_ttm, ev_to_sales_ttm, ps_ttm, pb,
+  dcf_log_ratio, rev_ttm_growth_yoy, op_margin_ttm, gross_margin_ttm,
+  net_debt_to_ebitda, roe_ttm, accruals_ratio.
+- `sector_rel` flag: earnings_yield, fcf_yield, ev_to_ebitda_ttm,
+  ev_to_sales_ttm, ps_ttm, pb, dcf_log_ratio, rev_ttm_growth_yoy,
+  op_margin_ttm, gross_margin_ttm.
