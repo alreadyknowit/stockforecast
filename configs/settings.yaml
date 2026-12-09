@@ -11,3 +11,6 @@ edgar_history_days_before_grid: 800
 edgar_max_requests_per_second: 5
 fred_max_requests_per_second: 2
 macro_history_days_before_grid: 800
+finnhub_max_requests_per_minute: 30
+news_lookback_days_before_grid: 28
+news_window_days: 14

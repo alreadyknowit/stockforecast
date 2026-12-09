@@ -34,6 +34,15 @@ from stockforecast.ingest.fred import (
     macro_range,
     macro_timeline,
 )
+from stockforecast.ingest.news import (
+    FinnhubClient,
+    fetch_news,
+    missing_news_windows,
+    month_starts,
+    monthly_article_counts,
+    news_wanted_range,
+    stored_articles,
+)
 from stockforecast.ingest.prices import fetch_prices
 from stockforecast.ingest.spf import (
     SPF_DATASET,
@@ -57,6 +66,7 @@ edgar_app = typer.Typer(help="Inspect stored SEC EDGAR data.", no_args_is_help=T
 macro_app = typer.Typer(help="Inspect stored FRED macroeconomic data.", no_args_is_help=True)
 spf_app = typer.Typer(help="Inspect Philadelphia Fed SPF data.", no_args_is_help=True)
 fed_app = typer.Typer(help="Debug stored SPF and SEP forecasts.", no_args_is_help=True)
+news_app = typer.Typer(help="Inspect stored company news.", no_args_is_help=True)
 app.add_typer(config_app, name="config")
 app.add_typer(store_app, name="store")
 app.add_typer(report_app, name="report")
@@ -66,6 +76,7 @@ app.add_typer(edgar_app, name="edgar")
 app.add_typer(macro_app, name="macro")
 app.add_typer(spf_app, name="spf")
 app.add_typer(fed_app, name="fed")
+app.add_typer(news_app, name="news")
 
 
 @app.command()
@@ -604,6 +615,186 @@ def _print_edgar_summaries(summaries: list[object]) -> None:
             typer.echo(f"  MISSING: {reason}")
         for reason in summary.errors:
             typer.echo(f"  ERROR: {reason}")
+
+
+def _require_finnhub_key(config: object) -> str:
+    secret = config.secrets.get("FINNHUB_API_KEY")
+    api_key = secret.get_secret_value().strip() if secret else ""
+    if not api_key:
+        raise typer.BadParameter(
+            "FINNHUB_API_KEY is missing; set it in .env before running news commands"
+        )
+    return api_key
+
+
+def _news_tickers(tickers: str | None, configured: list[object]) -> list[str]:
+    if tickers is None:
+        return list(dict.fromkeys(item.ticker.upper() for item in configured))
+    selected = [value.strip().upper() for value in tickers.split(",") if value.strip()]
+    if not selected:
+        raise typer.BadParameter("--tickers must contain at least one ticker")
+    known = {item.ticker.upper() for item in configured}
+    unknown = sorted(set(selected) - known)
+    if unknown:
+        raise typer.BadParameter(f"not found in configs/tickers.yaml: {', '.join(unknown)}")
+    return list(dict.fromkeys(selected))
+
+
+def _news_range(config: object) -> tuple[date, date]:
+    return news_wanted_range(
+        date.today(),
+        config.settings.warmup_weeks,
+        config.settings.window_weeks,
+        config.settings.news_lookback_days_before_grid,
+    )
+
+
+def _print_news_summaries(summaries: list[object]) -> None:
+    for summary in summaries:
+        earliest = summary.earliest_article_date or "N/A"
+        latest = summary.latest_article_date or "N/A"
+        typer.echo(
+            f"ticker/{summary.ticker}: windows fetched={summary.windows_fetched}, "
+            f"articles written={summary.articles_written}, "
+            f"windows MISSING={summary.windows_missing}, "
+            f"windows ERROR={summary.windows_error}, "
+            f"earliest={earliest}, latest={latest}, skipped items={summary.skipped_items}, "
+            f"key conflicts={summary.key_conflicts}"
+        )
+        if summary.nothing_to_fetch:
+            typer.echo("  nothing to fetch")
+        for warning in summary.warnings:
+            typer.echo(f"  WARNING: {warning}")
+        for reason in summary.errors:
+            typer.echo(f"  ERROR: {reason}")
+
+
+@fetch_app.command("news")
+def fetch_news_command(
+    tickers: str | None = typer.Option(
+        None, "--tickers", help="Comma-separated configured stocks."
+    ),
+    retry_missing: bool = typer.Option(False, "--retry-missing"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Fetch uncovered Finnhub company-news windows for configured stocks."""
+    config = load_settings()
+    api_key = _require_finnhub_key(config)
+    selected = _news_tickers(tickers, config.tickers)
+    start, end = _news_range(config)
+    data_dir = Path(config.settings.data_dir)
+    window_days = config.settings.news_window_days
+
+    if dry_run:
+        store_path = data_dir / "store.duckdb"
+        store = Store(data_dir, read_only=True) if store_path.is_file() else None
+        try:
+            for ticker in selected:
+                windows = missing_news_windows(
+                    store,
+                    ticker,
+                    start,
+                    end,
+                    window_days,
+                    retry_missing,
+                )
+                if not windows:
+                    typer.echo(f"ticker/{ticker}: no windows would be requested")
+                    continue
+                for window_start, window_end in windows:
+                    typer.echo(
+                        f"ticker/{ticker}: WOULD GET company-news "
+                        f"from={window_start} to={window_end}"
+                    )
+        finally:
+            if store is not None:
+                store.close()
+        typer.echo("Dry run complete; no network requests or writes made.")
+        return
+
+    client = FinnhubClient(
+        api_key,
+        max_requests_per_minute=config.settings.finnhub_max_requests_per_minute,
+    )
+    with Store(data_dir) as store:
+        summaries = fetch_news(
+            store,
+            selected,
+            start,
+            end,
+            client,
+            window_days=window_days,
+            retry_missing=retry_missing,
+        )
+    _print_news_summaries(summaries)
+
+
+@news_app.command("summary")
+def news_summary_command(
+    tickers: str | None = typer.Option(
+        None, "--tickers", help="Comma-separated configured stocks."
+    ),
+) -> None:
+    """Show monthly article counts across each ticker's wanted news range."""
+    config = load_settings()
+    _require_finnhub_key(config)
+    selected = _news_tickers(tickers, config.tickers)
+    start, end = _news_range(config)
+    store_path = Path(config.settings.data_dir) / "store.duckdb"
+    store = Store(config.settings.data_dir, read_only=True) if store_path.is_file() else None
+    try:
+        for ticker in selected:
+            counts = (
+                monthly_article_counts(store, ticker, start, end)
+                if store is not None
+                else [(month.strftime("%Y-%m"), 0) for month in month_starts(start, end)]
+            )
+            typer.echo(f"ticker/{ticker}: wanted range {start} through {end}")
+            typer.echo("month  articles")
+            for month, count in counts:
+                typer.echo(f"{month}  {count}")
+            articles = stored_articles(store, ticker, start, end) if store is not None else []
+            article_dates = [article["available_time"].date() for article in articles]
+            first_article = min(article_dates).isoformat() if article_dates else "N/A"
+            last_article = max(article_dates).isoformat() if article_dates else "N/A"
+            typer.echo(f"first article: {first_article}, last article: {last_article}")
+    finally:
+        if store is not None:
+            store.close()
+
+
+@news_app.command("show")
+def news_show_command(
+    ticker: str,
+    from_date: date | None = typer.Option(None, "--from", help="First event date, inclusive."),
+    to_date: date | None = typer.Option(None, "--to", help="Last event date, inclusive."),
+    limit: int = typer.Option(100, "--limit", min=1),
+) -> None:
+    """List stored news headlines for one configured stock."""
+    config = load_settings()
+    _require_finnhub_key(config)
+    selected = _news_tickers(ticker, config.tickers)[0]
+    if from_date is not None and to_date is not None and from_date > to_date:
+        raise typer.BadParameter("--from must be on or before --to")
+    store_path = Path(config.settings.data_dir) / "store.duckdb"
+    if not store_path.is_file():
+        typer.echo(f"No stored Finnhub news for {selected}.")
+        return
+    with Store(config.settings.data_dir, read_only=True) as store:
+        articles = stored_articles(store, selected, from_date, to_date)[:limit]
+    if not articles:
+        typer.echo(f"No stored Finnhub news for {selected} with the requested filters.")
+        return
+    rows = [
+        {
+            "date/time": article["available_time"].strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "source": article["source"],
+            "headline": article["headline"],
+            "url": article["url"],
+        }
+        for article in articles
+    ]
+    typer.echo(pd.DataFrame(rows).to_string(index=False))
 
 
 @fetch_app.command("edgar")

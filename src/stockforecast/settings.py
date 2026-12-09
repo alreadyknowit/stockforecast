@@ -36,6 +36,9 @@ class ProjectSettings(BaseModel):
     edgar_max_requests_per_second: float = Field(default=5, gt=0, le=5)
     fred_max_requests_per_second: float = Field(default=2, gt=0)
     macro_history_days_before_grid: int = Field(default=800, ge=0)
+    finnhub_max_requests_per_minute: int = Field(default=30, gt=0, le=60)
+    news_lookback_days_before_grid: int = Field(default=28, ge=0)
+    news_window_days: int = Field(default=14, gt=0)
 
 
 class TickerConfig(BaseModel):

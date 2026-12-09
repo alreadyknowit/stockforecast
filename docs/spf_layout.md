@@ -1,6 +1,6 @@
 # SPF meanLevel.xlsx layout
 
-Inspected: 2026-12-06
+Inspected: 2026-12-08
 
 ## NGDP
 
