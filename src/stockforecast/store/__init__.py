@@ -551,6 +551,65 @@ class Store:
                 missing.append((start, end))
         return _merge_ranges(missing)
 
+    def coverage_segments(
+        self,
+        scope: str,
+        dataset: str,
+        key: str,
+        wanted_start: date,
+        wanted_end: date,
+    ) -> list[tuple[date, date, str, str | None]]:
+        """Return coverage status segments over an inclusive date range."""
+        wanted_start = _as_date(wanted_start, "wanted_start")
+        wanted_end = _as_date(wanted_end, "wanted_end")
+        if wanted_start > wanted_end:
+            raise ValueError("wanted_start must be on or before wanted_end")
+        rows = self.connection.execute(
+            """
+            SELECT range_start, range_end, status, reason
+            FROM coverage
+            WHERE scope = ? AND dataset = ? AND key = ?
+              AND range_start <= ? AND range_end >= ?
+            """,
+            [scope, dataset, key, wanted_end, wanted_start],
+        ).fetchall()
+
+        boundaries = {wanted_start, wanted_end + timedelta(days=1)}
+        clipped: list[tuple[date, date, str, str | None]] = []
+        for start, end, status, reason in rows:
+            clipped_start = max(start, wanted_start)
+            clipped_end = min(end, wanted_end)
+            clipped.append((clipped_start, clipped_end, status, reason))
+            boundaries.add(clipped_start)
+            boundaries.add(clipped_end + timedelta(days=1))
+
+        segments: list[tuple[date, date, str, str | None]] = []
+        ordered_boundaries = sorted(boundaries)
+        for start, next_start in zip(ordered_boundaries, ordered_boundaries[1:]):
+            end = next_start - timedelta(days=1)
+            active = [row for row in clipped if row[0] <= start and row[1] >= end]
+            statuses = {row[2] for row in active}
+            if "OK" in statuses:
+                status = "OK"
+                reason = None
+            elif "ERROR" in statuses:
+                status = "ERROR"
+                reasons = sorted({row[3] for row in active if row[2] == status and row[3]})
+                reason = "; ".join(reasons) or None
+            elif "MISSING" in statuses:
+                status = "MISSING"
+                reasons = sorted({row[3] for row in active if row[2] == status and row[3]})
+                reason = "; ".join(reasons) or None
+            else:
+                status = "NEVER_ATTEMPTED"
+                reason = None
+            if segments and segments[-1][2:] == (status, reason):
+                previous = segments[-1]
+                segments[-1] = (previous[0], end, status, reason)
+            else:
+                segments.append((start, end, status, reason))
+        return segments
+
     def query_observations(
         self,
         scope: str | None = None,

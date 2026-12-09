@@ -7,6 +7,13 @@ import pandas as pd
 import typer
 
 from stockforecast import __version__
+from stockforecast.asof.report import (
+    availability_none_summary,
+    availability_report,
+    availability_show,
+    default_availability_grid,
+    parse_as_of,
+)
 from stockforecast.calendar_utils import (
     gradeable_until,
     grid_trading_date,
@@ -77,6 +84,8 @@ app.add_typer(macro_app, name="macro")
 app.add_typer(spf_app, name="spf")
 app.add_typer(fed_app, name="fed")
 app.add_typer(news_app, name="news")
+asof_app = typer.Typer(help="Inspect information visible at a point in time.", no_args_is_help=True)
+app.add_typer(asof_app, name="asof")
 
 
 @app.command()
@@ -1100,3 +1109,81 @@ def report_coverage(
             )
             return
         typer.echo(report.to_string(index=False))
+
+
+@asof_app.command("show")
+def asof_show_command(
+    ticker: str,
+    as_of: str = typer.Option(..., "--as-of", help="UTC date or timestamp cutoff."),
+    dataset: str | None = typer.Option(None, "--dataset", help="Limit to one dataset."),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Limit displayed identities."),
+) -> None:
+    """Show visible observations and ledger status for a ticker and its global data."""
+    try:
+        cutoff = parse_as_of(as_of)
+    except ValueError as error:
+        raise typer.BadParameter(str(error), param_hint="--as-of") from error
+    config = load_settings()
+    data_dir = Path(config.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        typer.echo(f"No stored data found at {data_dir / 'store.duckdb'}.")
+        return
+    ticker_config = next(
+        (item for item in config.tickers if item.ticker.upper() == ticker.upper()), None
+    )
+    sector_key = ticker_config.sector_etf if ticker_config else None
+    with Store(data_dir, read_only=True) as store:
+        result = availability_show(
+            store,
+            ticker.upper(),
+            cutoff,
+            sector_key=sector_key,
+            dataset=dataset,
+            limit=limit,
+        )
+    if result.empty:
+        typer.echo(f"No applicable datasets for {ticker.upper()} as of {cutoff.isoformat()}.")
+    else:
+        typer.echo(f"As of: {cutoff.isoformat()}")
+        typer.echo(result.to_string(index=False))
+
+
+@report_app.command("availability")
+def report_availability(
+    ticker: str,
+    step_weeks: int = typer.Option(4, "--step-weeks", min=1),
+    csv_path: Path | None = typer.Option(None, "--csv", help="Write rows to CSV."),
+) -> None:
+    """Report point-in-time availability over the configured weekly grid."""
+    config = load_settings()
+    data_dir = Path(config.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    ticker_config = next(
+        (item for item in config.tickers if item.ticker.upper() == ticker.upper()), None
+    )
+    sector_key = ticker_config.sector_etf if ticker_config else None
+    grid = default_availability_grid(
+        date.today(),
+        config.settings.warmup_weeks,
+        config.settings.window_weeks,
+        step_weeks,
+    )
+    with Store(data_dir, read_only=True) as store:
+        report = availability_report(
+            store,
+            ticker.upper(),
+            grid,
+            sector_key=sector_key,
+            configured_macro_series=load_macro_series(),
+        )
+    if csv_path is not None:
+        report.to_csv(csv_path, index=False)
+        typer.echo(f"CSV written: {csv_path}")
+    if report.empty:
+        typer.echo("The configured weekly grid is empty.")
+        return
+    typer.echo(report.to_string(index=False))
+    typer.echo("NONE grid dates by family:")
+    for family, count in availability_none_summary(report).items():
+        typer.echo(f"  {family}: {count}")

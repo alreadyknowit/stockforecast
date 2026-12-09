@@ -26,9 +26,15 @@ TRANSIENT_RETRIES = 3
 class FinnhubRequestError(RuntimeError):
     """Finnhub request failed or returned an invalid response."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        response_body: str | None = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.response_body = response_body
 
 
 class FinnhubRateLimitError(FinnhubRequestError):
@@ -130,7 +136,9 @@ class FinnhubClient:
                 transient_retries += 1
                 continue
             if status >= 400:
-                raise FinnhubRequestError(f"HTTP {status}", status)
+                response_body = str(getattr(response, "text", "") or "")
+                response_body = response_body.replace(self.api_key, "[REDACTED]")
+                raise FinnhubRequestError(f"HTTP {status}", status, response_body=response_body)
 
             try:
                 payload = response.json()
@@ -330,6 +338,7 @@ def fetch_news(
     pending: deque[tuple[str, date, date]] = deque()
 
     for ticker in summaries:
+        _annotate_prior_history_limited_windows(store, run_id, ticker)
         for missing_start, missing_end in missing_news_windows(
             store,
             ticker,
@@ -367,6 +376,43 @@ def fetch_news(
                     unfinished_summary.errors.append(reason)
                 pending.clear()
                 break
+            except FinnhubRequestError as error:
+                reason = None
+                if error.status_code in {401, 403}:
+                    reason = _provider_history_reason(
+                        store,
+                        ticker,
+                        range_end,
+                        error.status_code,
+                        error.response_body or "",
+                    )
+                if reason is not None:
+                    _record_coverage(
+                        store,
+                        run_id,
+                        ticker,
+                        range_start,
+                        range_end,
+                        "MISSING",
+                        reason,
+                        0,
+                    )
+                    summary.windows_missing += 1
+                    continue
+                reason = str(error) or type(error).__name__
+                _record_coverage(
+                    store,
+                    run_id,
+                    ticker,
+                    range_start,
+                    range_end,
+                    "ERROR",
+                    reason,
+                    0,
+                )
+                summary.windows_error += 1
+                summary.errors.append(reason)
+                continue
             except Exception as error:
                 reason = str(error) or type(error).__name__
                 _record_coverage(
@@ -435,6 +481,7 @@ def fetch_news(
                     0,
                 )
             else:
+                history_reason = _provider_history_reason(store, ticker, range_end, 200, "[]")
                 _record_coverage(
                     store,
                     run_id,
@@ -442,7 +489,7 @@ def fetch_news(
                     range_start,
                     range_end,
                     "MISSING",
-                    EMPTY_WINDOW_REASON,
+                    history_reason or EMPTY_WINDOW_REASON,
                     0,
                 )
                 summary.windows_missing += 1
@@ -478,6 +525,80 @@ def _record_coverage(
         row_count=row_count,
         run_id=run_id,
     )
+
+
+def _provider_history_reason(
+    store: Store,
+    ticker: str,
+    range_end: date,
+    status_code: int,
+    response_body: str,
+) -> str | None:
+    """Explain an old range as provider-limited only before observed history."""
+    earliest = store.connection.execute(
+        """
+        SELECT MIN(event_time) FROM observations
+        WHERE scope = 'ticker' AND dataset = ? AND key = ?
+        """,
+        [NEWS_DATASET, ticker.upper()],
+    ).fetchone()[0]
+    if earliest is None or range_end >= earliest:
+        return None
+    short_body = " ".join(response_body.split()) or "<empty body>"
+    if len(short_body) > 120:
+        short_body = short_body[:117] + "..."
+    return (
+        f"provider free plan serves no history before {earliest.isoformat()} "
+        f"(HTTP {status_code}: {short_body})"
+    )
+
+
+def _annotate_prior_history_limited_windows(store: Store, run_id: str, ticker: str) -> None:
+    """Append precise reasons to prior empty windows before observed history."""
+    earliest = store.connection.execute(
+        """
+        SELECT MIN(event_time) FROM observations
+        WHERE scope = 'ticker' AND dataset = ? AND key = ?
+        """,
+        [NEWS_DATASET, ticker.upper()],
+    ).fetchone()[0]
+    if earliest is None:
+        return
+    rows = store.connection.execute(
+        """
+        SELECT DISTINCT range_start, range_end
+        FROM coverage
+        WHERE scope = 'ticker' AND dataset = ? AND key = ?
+          AND status = 'MISSING' AND reason = ? AND range_end < ?
+        ORDER BY range_start, range_end
+        """,
+        [NEWS_DATASET, ticker.upper(), EMPTY_WINDOW_REASON, earliest],
+    ).fetchall()
+    for range_start, range_end in rows:
+        reason = _provider_history_reason(store, ticker, range_end, 200, "[]")
+        if reason is None:
+            continue
+        already_recorded = store.connection.execute(
+            """
+            SELECT 1 FROM coverage
+            WHERE scope = 'ticker' AND dataset = ? AND key = ?
+              AND range_start = ? AND range_end = ? AND status = 'MISSING' AND reason = ?
+            LIMIT 1
+            """,
+            [NEWS_DATASET, ticker.upper(), range_start, range_end, reason],
+        ).fetchone()
+        if already_recorded:
+            continue
+        _record_coverage(
+            store,
+            run_id,
+            ticker,
+            range_start,
+            range_end,
+            "MISSING",
+            reason,
+            0,
+        )
 
 
 def month_starts(start: date, end: date) -> list[date]:

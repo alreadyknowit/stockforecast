@@ -255,6 +255,134 @@ def test_error_windows_are_retried_on_the_next_run(temporary_store: Store) -> No
     assert len(fake.calls) == 2
 
 
+def test_finnhub_error_captures_response_body_without_api_key() -> None:
+    class Response:
+        status_code = 401
+        text = "invalid token: test-secret"
+
+    class Session:
+        def get(self, *_args, **_kwargs):
+            return Response()
+
+    client = FinnhubClient("test-secret", session=Session())
+    with pytest.raises(FinnhubRequestError) as raised:
+        client.get_company_news("AAPL", date(2025, 10, 1), date(2025, 10, 14))
+    assert raised.value.status_code == 401
+    assert raised.value.response_body == "invalid token: [REDACTED]"
+
+
+def test_old_history_401_is_missing_but_recent_401_remains_error(
+    temporary_store: Store,
+) -> None:
+    rows, _ = article_observations(
+        "AAPL",
+        [article(999, when=datetime(2025, 12, 11, 12, tzinfo=UTC))],
+        datetime(2025, 12, 12, tzinfo=UTC),
+    )
+    temporary_store.write_observations(pd.DataFrame(rows), "seed-history")
+    fake = FixtureNewsClient(
+        FinnhubRequestError("HTTP 401", 401, response_body='{"error":"history unavailable"}')
+    )
+
+    old = fetch_news(
+        temporary_store,
+        ["AAPL"],
+        date(2025, 10, 1),
+        date(2025, 10, 14),
+        fake,
+        window_days=14,
+    )[0]
+    recent = fetch_news(
+        temporary_store,
+        ["AAPL"],
+        date(2026, 1, 1),
+        date(2026, 1, 14),
+        fake,
+        window_days=14,
+    )[0]
+
+    coverage = temporary_store.connection.execute(
+        "SELECT range_start, status, reason FROM coverage "
+        "WHERE dataset = ? AND key = 'AAPL' ORDER BY fetched_at",
+        [NEWS_DATASET],
+    ).fetchall()
+    assert old.windows_missing == 1 and old.windows_error == 0
+    assert recent.windows_error == 1 and recent.windows_missing == 0
+    assert coverage[-2] == (
+        date(2025, 10, 1),
+        "MISSING",
+        "provider free plan serves no history before 2025-12-11 "
+        '(HTTP 401: {"error":"history unavailable"})',
+    )
+    assert coverage[-1][1:] == ("ERROR", "HTTP 401")
+
+
+def test_empty_old_history_response_records_provider_boundary(temporary_store: Store) -> None:
+    rows, _ = article_observations(
+        "AAPL",
+        [article(1000, when=datetime(2025, 12, 11, 12, tzinfo=UTC))],
+        datetime(2025, 12, 12, tzinfo=UTC),
+    )
+    temporary_store.write_observations(pd.DataFrame(rows), "seed-history")
+    summary = fetch_news(
+        temporary_store,
+        ["AAPL"],
+        date(2025, 10, 1),
+        date(2025, 10, 14),
+        FixtureNewsClient([]),
+        window_days=14,
+    )[0]
+    coverage = temporary_store.coverage_report(dataset=NEWS_DATASET, key="AAPL")
+    assert summary.windows_missing == 1
+    assert coverage.loc[0, "status"] == "MISSING"
+    assert coverage.loc[0, "reasons"] == (
+        "provider free plan serves no history before 2025-12-11 (HTTP 200: [])"
+    )
+
+
+def test_existing_empty_old_windows_get_specific_reason_without_network_retry(
+    temporary_store: Store,
+) -> None:
+    rows, _ = article_observations(
+        "AAPL",
+        [article(1001, when=datetime(2025, 12, 11, 12, tzinfo=UTC))],
+        datetime(2025, 12, 12, tzinfo=UTC),
+    )
+    temporary_store.write_observations(pd.DataFrame(rows), "seed-history")
+    old_run = temporary_store.begin_run("legacy empty window")
+    temporary_store.record_coverage(
+        "ticker",
+        NEWS_DATASET,
+        "AAPL",
+        "finnhub",
+        date(2025, 10, 1),
+        date(2025, 10, 14),
+        "MISSING",
+        EMPTY_WINDOW_REASON,
+        0,
+        old_run,
+    )
+    temporary_store.end_run(old_run)
+    client = FixtureNewsClient([])
+
+    summary = fetch_news(
+        temporary_store,
+        ["AAPL"],
+        date(2025, 10, 1),
+        date(2025, 10, 14),
+        client,
+        window_days=14,
+    )[0]
+    reasons = temporary_store.connection.execute(
+        "SELECT reason FROM coverage WHERE dataset = ? AND key='AAPL' "
+        "AND range_start = ? ORDER BY fetched_at",
+        [NEWS_DATASET, date(2025, 10, 1)],
+    ).fetchall()
+    assert summary.nothing_to_fetch
+    assert client.calls == []
+    assert ("provider free plan serves no history before 2025-12-11 (HTTP 200: [])",) in reasons
+
+
 def test_newer_missing_coverage_supersedes_an_older_error_for_that_date(
     temporary_store: Store,
 ) -> None:
@@ -289,9 +417,9 @@ def test_newer_missing_coverage_supersedes_an_older_error_for_that_date(
     )
     temporary_store.end_run(new_run)
 
-    assert missing_news_windows(
-        temporary_store, "AAPL", date(2025, 2, 1), date(2025, 2, 2), 2
-    ) == [(date(2025, 2, 2), date(2025, 2, 2))]
+    assert missing_news_windows(temporary_store, "AAPL", date(2025, 2, 1), date(2025, 2, 2), 2) == [
+        (date(2025, 2, 2), date(2025, 2, 2))
+    ]
 
 
 def test_two_429_responses_stop_run_and_mark_all_unfinished_windows(
@@ -432,9 +560,12 @@ def test_monthly_summary_includes_zero_months(temporary_store: Store) -> None:
     temporary_store.write_observations(pd.DataFrame(rows), run_id)
     temporary_store.end_run(run_id)
 
-    assert monthly_article_counts(
-        temporary_store, "AAPL", date(2025, 1, 1), date(2025, 4, 1)
-    ) == [("2025-01", 1), ("2025-02", 0), ("2025-03", 2), ("2025-04", 0)]
+    assert monthly_article_counts(temporary_store, "AAPL", date(2025, 1, 1), date(2025, 4, 1)) == [
+        ("2025-01", 1),
+        ("2025-02", 0),
+        ("2025-03", 2),
+        ("2025-04", 0),
+    ]
 
 
 def test_news_summary_command_prints_monthly_counts_and_first_last_dates(

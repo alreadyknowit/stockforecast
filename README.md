@@ -19,6 +19,10 @@ explicit schema-fix migration.
 Audit notes: `price_daily` has one close/bar per symbol and event date; FRED daily
 series use a unique date, vintage series use date plus release availability, and
 `fred_meta` uses per-fetch availability. These keys are distinct by design.
+`fred_meta` rows are stamped at fetch time and describe retrieval metadata, not
+historical market availability; availability family reports therefore exclude
+that dataset. The availability report's four-week news count counts distinct
+news item IDs (the suffix in each stored `headline:<id>` field), not field rows.
 SPF forecast rows use their true deadline and publication time; multiple forecasts
 sharing those timestamps still require distinct field identifiers if the provider
 returns them, so verify this against fixtures before expanding SPF coverage.

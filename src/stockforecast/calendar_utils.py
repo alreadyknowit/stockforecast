@@ -2,7 +2,7 @@
 
 from bisect import bisect_right
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 
@@ -15,6 +15,13 @@ class GridWeek:
 
     date: date
     phase: str
+
+
+def grid_as_of(friday: date) -> datetime:
+    """Return the point-in-time cutoff for a Friday grid row."""
+    if friday.weekday() != 4:
+        raise ValueError("grid_as_of requires a Friday")
+    return datetime.combine(friday, time(21), tzinfo=timezone.utc)
 
 
 def last_complete_friday(today: date) -> date:
