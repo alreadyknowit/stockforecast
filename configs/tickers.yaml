@@ -2,9 +2,12 @@
 - ticker: AAPL
   sector: Technology
   sector_etf: XLK
+  aliases: [Apple]
 - ticker: XOM
   sector: Energy
   sector_etf: XLE
+  aliases: [Exxon, ExxonMobil]
 - ticker: JNJ
   sector: Health Care
   sector_etf: XLV
+  aliases: [Johnson & Johnson, J&J]

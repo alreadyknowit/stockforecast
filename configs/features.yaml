@@ -139,6 +139,58 @@ xs:
   min_universe: 20
   min_sector_size: 4
 
+events:
+  # SEC 8-K item groups (items parsed from the stored edgar_filing value_text).
+  # Amendments (forms listed in amendment_forms) are excluded from every count
+  # and from the earnings events.
+  form_8k: "8-K"
+  form_4: "4"
+  amendment_forms: ["8-K/A", "4/A"]
+  item_groups:
+    earnings: ["2.02"]
+    leadership: ["5.02"]
+    material: ["1.01", "1.02", "1.03", "2.01", "2.03", "2.04", "2.05", "2.06", "3.01", "3.02", "3.03", "4.01", "4.02", "5.01"]
+    red_flag: ["1.03", "3.01", "4.01", "4.02"]
+  # Not used by any group count; still counted by the total 8-K activity features.
+  ignored_items: ["9.01", "5.07", "7.01", "8.01"]
+  earnings_lookback_days: 200
+  earnings_reaction_max_age_days: 120
+  market_close_time: "16:00"
+  market_timezone: America/New_York
+  benchmark: SPY
+  windows_days:
+    count_8k_material_13w: 91
+    exec_change_26w: 182
+    red_flag_8k_52w: 365
+    activity_short: 91
+    activity_long: 365
+  # Ratio denominator: long-window count divided by this many short windows.
+  activity_long_to_short: 4
+
+news:
+  model_id: ProsusAI/finbert
+  # Exact Hugging Face commit of ProsusAI/finbert (looked up 2026-12-09).
+  model_revision: 0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031
+  batch_size: 64
+  max_length: 64
+  sample_headlines: 10
+  # Display sample of score-news: first N headlines in sha256(seed:news_id) order.
+  sample_seed: 17
+  dedupe_days: 3
+  windows_days:
+    short: 7
+    medium: 28
+    long: 91
+  # Volume ratio denominator: long-window count divided by this many short windows.
+  long_to_short_windows: 13
+  min_relevant:
+    news_tone_1w: 5
+    news_tone_4w: 10
+    news_tone_long: 20
+    news_neg_share_4w: 10
+  negative_label: negative
+  explain_extreme_headlines: 10
+
 registry:
   ret_1w: {module: technical, description: Adjusted-close return over one calendar week, min_history: 5, inputs: [price_daily], xs: false, sector_rel: false}
   ret_4w: {module: technical, description: Adjusted-close return over four calendar weeks, min_history: 21, inputs: [price_daily], xs: true, sector_rel: false}
@@ -264,3 +316,18 @@ registry:
   rel_sector_ret_4w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 4 calendar weeks, min_history: 21, inputs: [price_daily]}
   rel_sector_ret_12w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 12 calendar weeks, min_history: 63, inputs: [price_daily]}
   rel_sector_ret_26w: {module: technical_rel, description: Ticker minus its sector ETF adjusted-close return over 26 calendar weeks, min_history: 127, inputs: [price_daily]}
+  days_since_earnings_8k: {module: events, description: Calendar days from the latest visible non-amended 8-K with item 2.02 to as_of (NULL if none within 200 days), min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  earnings_reaction_abn: {module: events, description: "Stock minus SPY log adjusted-close return from the session before to the session after the first close following the latest usable 2.02 8-K", min_history: 1, inputs: [edgar_filing, price_daily], xs: true, sector_rel: false}
+  count_8k_material_13w: {module: events, description: Non-amended 8-Ks in the last 91 days with at least one material-group item, min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  exec_change_26w: {module: events, description: Non-amended 8-Ks with item 5.02 in the last 182 days, min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  red_flag_8k_52w: {module: events, description: Non-amended 8-Ks with a red-flag item in the last 365 days, min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  filing_8k_activity_ratio: {module: events, description: Non-amended 8-K count in 91 days divided by the 365-day count over 4, min_history: 1, inputs: [edgar_filing], xs: true, sector_rel: false}
+  form4_count_13w: {module: events, description: Non-amended Form 4 filings in the last 91 days (filing activity only), min_history: 1, inputs: [edgar_filing], xs: false, sector_rel: false}
+  form4_activity_ratio: {module: events, description: Non-amended Form 4 count in 91 days divided by the 365-day count over 4 (filing activity only), min_history: 1, inputs: [edgar_filing], xs: true, sector_rel: false}
+  news_count_1w: {module: news, description: Deduplicated news items in the last 7 days (relevant or not), min_history: 1, inputs: [news_company], xs: false, sector_rel: false}
+  news_volume_ratio_1w_13w: {module: news, description: Deduplicated news count in 7 days divided by the 91-day count over 13, min_history: 1, inputs: [news_company], xs: true, sector_rel: false}
+  news_relevant_share_4w: {module: news, description: Share of deduplicated items in 28 days whose headline names the ticker or an alias, min_history: 1, inputs: [news_company], xs: false, sector_rel: false}
+  news_tone_1w: {module: news, description: Mean FinBERT p_positive minus p_negative of relevant headlines in 7 days (at least 5), min_history: 5, inputs: [news_company, news_sentiment], xs: false, sector_rel: false}
+  news_tone_4w: {module: news, description: Mean FinBERT p_positive minus p_negative of relevant headlines in 28 days (at least 10), min_history: 10, inputs: [news_company, news_sentiment], xs: true, sector_rel: false}
+  news_tone_chg_1w_13w: {module: news, description: news_tone_1w minus the mean tone of relevant headlines in 91 days (at least 20), min_history: 20, inputs: [news_company, news_sentiment], xs: false, sector_rel: false}
+  news_neg_share_4w: {module: news, description: Share of relevant headlines in 28 days labeled negative by FinBERT (at least 10), min_history: 10, inputs: [news_company, news_sentiment], xs: false, sector_rel: false}

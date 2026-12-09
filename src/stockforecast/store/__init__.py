@@ -99,7 +99,35 @@ CREATE TABLE IF NOT EXISTS quarterly_flows (
     run_id VARCHAR NOT NULL,
     PRIMARY KEY (ticker, as_of, item, period_end)
 );
+
+-- Derived, rebuildable FinBERT headline scores. Holds no time used for
+-- visibility: features join it to the news_company observation and filter on
+-- that observation's available_time. scored_at is audit information only.
+CREATE TABLE IF NOT EXISTS news_sentiment (
+    ticker VARCHAR NOT NULL,
+    news_id VARCHAR NOT NULL,
+    model_id VARCHAR NOT NULL,
+    model_revision VARCHAR NOT NULL,
+    p_positive DOUBLE NOT NULL,
+    p_negative DOUBLE NOT NULL,
+    p_neutral DOUBLE NOT NULL,
+    label VARCHAR NOT NULL,
+    scored_at TIMESTAMP NOT NULL,
+    PRIMARY KEY (ticker, news_id, model_revision)
+);
 """
+
+NEWS_SENTIMENT_COLUMNS = (
+    "ticker",
+    "news_id",
+    "model_id",
+    "model_revision",
+    "p_positive",
+    "p_negative",
+    "p_neutral",
+    "label",
+    "scored_at",
+)
 
 
 def _is_null(value: Any) -> bool:
@@ -865,6 +893,105 @@ class Store:
             self._insert_frame("quarterly_flows", prepared)
         return len(prepared)
 
+    def _has_table(self, table: str) -> bool:
+        return bool(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?", [table]
+            ).fetchone()[0]
+        )
+
+    def insert_news_sentiment(self, rows: list[dict[str, Any]]) -> int:
+        """Insert derived headline scores; rows already scored for a revision are kept."""
+        if not rows:
+            return 0
+        prepared = []
+        for row in rows:
+            probabilities = [float(row[name]) for name in ("p_positive", "p_negative", "p_neutral")]
+            if any(not math.isfinite(value) or value < 0 or value > 1 for value in probabilities):
+                raise ValueError("sentiment probabilities must be finite and within [0, 1]")
+            prepared.append(
+                (
+                    str(row["ticker"]).upper(),
+                    str(row["news_id"]),
+                    str(row["model_id"]),
+                    str(row["model_revision"]),
+                    *probabilities,
+                    str(row["label"]),
+                    _as_utc_naive(row["scored_at"], "scored_at"),
+                )
+            )
+        frame = pd.DataFrame.from_records(prepared, columns=list(NEWS_SENTIMENT_COLUMNS))
+        # register() refuses to run while an earlier result is only partly fetched
+        # (for example after fetchone()); a fully fetched statement clears it.
+        self.connection.execute("SELECT 1").fetchall()
+        self.connection.register("_sentiment_rows", frame)
+        try:
+            before = self.connection.execute(
+                "SELECT COUNT(*) FROM news_sentiment"
+            ).fetchall()[0][0]
+            self.connection.execute(
+                "INSERT OR IGNORE INTO news_sentiment SELECT * FROM _sentiment_rows"
+            ).fetchall()
+            after = self.connection.execute(
+                "SELECT COUNT(*) FROM news_sentiment"
+            ).fetchall()[0][0]
+        finally:
+            self.connection.unregister("_sentiment_rows")
+        return int(after - before)
+
+    def read_news_sentiment(
+        self, ticker: str | None = None, model_revision: str | None = None
+    ) -> pd.DataFrame:
+        """Read derived headline scores (empty when the table was never created)."""
+        if not self._has_table("news_sentiment"):
+            return pd.DataFrame(columns=list(NEWS_SENTIMENT_COLUMNS))
+        filters: list[str] = []
+        parameters: list[Any] = []
+        if ticker is not None:
+            filters.append("ticker = ?")
+            parameters.append(ticker.upper())
+        if model_revision is not None:
+            filters.append("model_revision = ?")
+            parameters.append(model_revision)
+        where = f" WHERE {' AND '.join(filters)}" if filters else ""
+        return self.connection.execute(
+            "SELECT * FROM news_sentiment" + where + " ORDER BY ticker, news_id",
+            parameters,
+        ).fetchdf()
+
+    def poison_news_sentiment_after(self, as_of: datetime) -> int:
+        """Swap positive and negative scores of news items first visible after as_of.
+
+        Diagnostic copies only (leak-check). Labels are flipped consistently.
+        """
+        if not self._has_table("news_sentiment"):
+            return 0
+        cutoff = _as_utc_naive(as_of, "as_of")
+        future = """
+            SELECT DISTINCT key AS ticker, split_part(field, ':', 2) AS news_id
+            FROM observations
+            WHERE dataset = 'news_company' AND available_time > ?
+        """
+        count = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM news_sentiment s JOIN ({future}) f "
+                "USING (ticker, news_id)",
+                [cutoff],
+            ).fetchone()[0]
+        )
+        self.connection.execute(
+            f"""UPDATE news_sentiment AS s
+                SET p_positive = s.p_negative,
+                    p_negative = s.p_positive,
+                    label = CASE s.label WHEN 'positive' THEN 'negative'
+                                         WHEN 'negative' THEN 'positive'
+                                         ELSE 'negative' END
+                FROM ({future}) AS f
+                WHERE s.ticker = f.ticker AND s.news_id = f.news_id""",
+            [cutoff],
+        )
+        return count
+
     def _insert_frame(self, table: str, rows: list[tuple[Any, ...]]) -> None:
         """Insert many derived rows in one statement (executemany is very slow in DuckDB)."""
         columns = [
@@ -943,6 +1070,127 @@ class Store:
             "rescaled_price_rows": rescaled,
         }
 
+    def poison_events_and_news_after(
+        self, as_of: datetime, *, items: list[str], headline: str
+    ) -> dict[str, int]:
+        """Make future filings and headlines maximally misleading; diagnostic copies only.
+
+        Rewrites every future edgar_filing row so it carries ``items`` (parseable
+        JSON, so a leaking reader would count it), rewrites every future
+        news_company headline to ``headline`` prefixed by the ticker, and adds one
+        synthetic future 8-K, Form 4 and headline per key whose event_time lies
+        in the past (available_time one hour after as_of). A feature that changes
+        reveals a reader that ignores available_time.
+        """
+        cutoff = _as_utc_naive(as_of, "as_of")
+        connection = self.connection
+        filings = int(
+            connection.execute(
+                """SELECT COUNT(*) FROM observations
+                   WHERE dataset = 'edgar_filing' AND available_time > ?""",
+                [cutoff],
+            ).fetchone()[0]
+        )
+        connection.execute(
+            """UPDATE observations
+               SET value_text = json_object(
+                   'accession', split_part(field, ':', 2), 'items', ?::JSON
+               )::VARCHAR
+               WHERE dataset = 'edgar_filing' AND available_time > ?""",
+            [json.dumps(list(items)), cutoff],
+        )
+        news = int(
+            connection.execute(
+                """SELECT COUNT(*) FROM observations
+                   WHERE dataset = 'news_company' AND available_time > ?""",
+                [cutoff],
+            ).fetchone()[0]
+        )
+        connection.execute(
+            """UPDATE observations
+               SET value_text = json_object(
+                   'headline', key || ' ' || ?, 'id', split_part(field, ':', 2)
+               )::VARCHAR
+               WHERE dataset = 'news_company' AND available_time > ?""",
+            [headline, cutoff],
+        )
+        future = cutoff + timedelta(hours=1)
+        rows: list[dict[str, Any]] = []
+        keys = connection.execute(
+            """SELECT DISTINCT dataset, key FROM observations
+               WHERE scope = 'ticker' AND dataset IN ('edgar_filing', 'news_company')"""
+        ).fetchall()
+        sentiment_rows: list[dict[str, Any]] = []
+        revisions = (
+            self.read_news_sentiment()[["model_id", "model_revision"]]
+            .drop_duplicates()
+            .itertuples(index=False)
+            if self._has_table("news_sentiment")
+            else []
+        )
+        revisions = list(revisions)
+        for dataset, key in keys:
+            base = {
+                "scope": "ticker",
+                "dataset": dataset,
+                "key": key,
+                "available_time": future,
+                "value_num": 1.0,
+                "source": "leak_check_poison",
+                "fetched_at": future,
+            }
+            if dataset == "edgar_filing":
+                for form in ("8-K", "4"):
+                    accession = f"POISON-{form}-{key}"
+                    rows.append(
+                        {
+                            **base,
+                            "field": f"{form}:{accession}",
+                            "event_time": (cutoff - timedelta(days=30)).date(),
+                            "value_text": json.dumps(
+                                {"accession": accession, "items": list(items)}
+                            ),
+                        }
+                    )
+            else:
+                news_id = f"poison-{key}"
+                rows.append(
+                    {
+                        **base,
+                        "field": f"headline:{news_id}",
+                        "event_time": (cutoff - timedelta(days=10)).date(),
+                        "value_text": json.dumps(
+                            {"headline": f"{key} {headline}", "id": news_id}
+                        ),
+                    }
+                )
+                for model_id, revision in revisions:
+                    sentiment_rows.append(
+                        {
+                            "ticker": key,
+                            "news_id": news_id,
+                            "model_id": model_id,
+                            "model_revision": revision,
+                            "p_positive": 0.0,
+                            "p_negative": 1.0,
+                            "p_neutral": 0.0,
+                            "label": "negative",
+                            "scored_at": future,
+                        }
+                    )
+        inserted = 0
+        if rows:
+            frame = pd.DataFrame(rows, columns=list(OBSERVATION_COLUMNS))
+            inserted = self.write_observations(frame, "leak-check-poison")["inserted"]
+        self.insert_news_sentiment(sentiment_rows)
+        sentiment = self.poison_news_sentiment_after(cutoff)
+        return {
+            "future_filings_rewritten": filings,
+            "future_headlines_rewritten": news,
+            "synthetic_future_rows": int(inserted),
+            "future_sentiment_rows_changed": sentiment,
+        }
+
     def distinct_observation_keys(self) -> int:
         """Return the distinct (scope, dataset, key) tuples in observations."""
         return self.connection.execute(
@@ -950,4 +1198,4 @@ class Store:
         ).fetchone()[0]
 
 
-__all__ = ["Store"]
+__all__ = ["NEWS_SENTIMENT_COLUMNS", "Store"]

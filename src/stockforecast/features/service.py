@@ -9,8 +9,9 @@ from typing import Any
 
 import pandas as pd
 
-from stockforecast.asof import AsOfPanel, ledger_status
+from stockforecast.asof import AsOfPanel, LedgerView, NewsSentimentLookup, ledger_status
 from stockforecast.features.cross_section import compute_cross_section
+from stockforecast.features.events import compute_events
 from stockforecast.features.fed import FedInputs, SpfMapping, compute_fed, read_spf_mapping
 from stockforecast.features.fundamental import (
     FundamentalContext,
@@ -18,6 +19,7 @@ from stockforecast.features.fundamental import (
 )
 from stockforecast.features.macro import MACRO_SERIES, MacroInputs, compute_macro
 from stockforecast.features.market import compute_market, compute_technical_rel
+from stockforecast.features.news import compute_news
 from stockforecast.features.registry import (
     feature_registry,
     load_feature_config,
@@ -66,6 +68,8 @@ class FeatureService:
         self.mapping = load_fundamentals_map(config_dir)
         self.registry = feature_registry(self.settings)
         self._panels: dict[tuple[str, str, str], AsOfPanel] = {}
+        self._ledger_views: dict[tuple[str, str, str], LedgerView] = {}
+        self._sentiment: dict[str, NewsSentimentLookup] = {}
         self._ledgers: dict[str, list[tuple[date, date, str, str | None]]] = {}
         doc = Path(spf_columns_doc or self.settings["fed"]["spf_columns_doc"])
         self.spf_columns_doc = doc if doc.is_absolute() else PROJECT_ROOT / doc
@@ -170,7 +174,11 @@ class FeatureService:
         for item in tickers:
             symbol = item.ticker.upper()
             base[symbol] = self.compute(
-                symbol, as_of, item.sector, sector_etf=getattr(item, "sector_etf", None)
+                symbol,
+                as_of,
+                item.sector,
+                sector_etf=getattr(item, "sector_etf", None),
+                aliases=getattr(item, "aliases", None),
             ).values
             sectors[symbol] = item.sector
         xs = compute_cross_section(
@@ -193,12 +201,27 @@ class FeatureService:
             )
         return self._panels[identity]
 
+    def ledger_view(self, scope: str, dataset: str, key: str) -> LedgerView:
+        identity = (scope, dataset, key.upper())
+        if identity not in self._ledger_views:
+            self._ledger_views[identity] = LedgerView(self.store, scope, dataset, key.upper())
+        return self._ledger_views[identity]
+
+    def sentiment(self, ticker: str) -> NewsSentimentLookup:
+        ticker = ticker.upper()
+        if ticker not in self._sentiment:
+            self._sentiment[ticker] = NewsSentimentLookup(
+                self.store, ticker, str(self.settings["news"]["model_revision"])
+            )
+        return self._sentiment[ticker]
+
     def compute(
         self,
         ticker: str,
         as_of: datetime,
         sector: str,
         sector_etf: str | None = None,
+        aliases: list[str] | None = None,
     ) -> FeatureComputation:
         if as_of.tzinfo is None:
             raise ValueError("as_of must be timezone-aware")
@@ -258,8 +281,36 @@ class FeatureService:
             self.settings,
             self.registry,
         )
+        events = compute_events(
+            ticker,
+            cutoff,
+            filing_rows,
+            self.ledger_view("ticker", "edgar_filing", ticker),
+            price_data,
+            spy_data,
+            self.ledger_view("global", "price_daily", self.settings["events"]["benchmark"]),
+            self.settings,
+            self.registry,
+        )
+        news = compute_news(
+            ticker,
+            cutoff,
+            self._panel("ticker", "news_company", ticker).at(cutoff),
+            self.ledger_view("ticker", "news_company", ticker),
+            self.sentiment(ticker),
+            aliases,
+            self.settings,
+            self.registry,
+        )
         return FeatureComputation(
-            values={**technical, **fundamental_values, **valuation_values, **relative},
+            values={
+                **technical,
+                **fundamental_values,
+                **valuation_values,
+                **relative,
+                **events,
+                **news,
+            },
             registry=self.registry,
             fundamental_context=context,
             dcf_details=dcf_details,

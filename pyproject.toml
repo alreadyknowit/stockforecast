@@ -26,6 +26,11 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.5",
 ]
+# FinBERT headline scoring (features score-news). CPU inference only.
+news = [
+    "transformers>=4.40",
+    "torch>=2.9",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

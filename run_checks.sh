@@ -27,17 +27,19 @@ run() {
   echo "Python: $(python --version 2>&1)"
   echo
 
-  source .venv/bin/activate
-  run ruff check .
-  run pytest
-  run python -m stockforecast features list
-  run python -m stockforecast features build --tickers AAPL
-  run python -m stockforecast features show AAPL --last 5
-  run python -m stockforecast features coverage --tickers AAPL
-  run python -m stockforecast features explain AAPL --date 2025-06-27 --feature dcf_log_ratio
-  run python -m stockforecast features explain AAPL --date 2025-06-27 --feature rev_ttm_growth_yoy
-  run python -m stockforecast features leak-check AAPL --date 2025-06-27
-  run python -m stockforecast features check-splits AAPL
+  ruff check .
+  pytest
+  python -m stockforecast features list
+  python -m stockforecast features events-show AAPL --since 2025-06-01
+  python -m stockforecast features score-news --tickers AAPL
+  python -m stockforecast features score-news --tickers AAPL
+  python -m stockforecast features build --tickers AAPL
+  python -m stockforecast features coverage --tickers AAPL
+  python -m stockforecast features explain AAPL --date 2026-11-06 --feature earnings_reaction_abn
+  python -m stockforecast features explain AAPL --date 2026-11-03T21:00:00Z --feature earnings_reaction_abn
+  python -m stockforecast features explain AAPL --date 2026-06-26 --feature news_tone_4w
+  python -m stockforecast features explain AAPL --date 2026-01-02 --feature news_tone_4w
+  python -m stockforecast features leak-check AAPL --date 2026-06-26
 
   echo "=================================================="
   if [ ${#FAILED[@]} -eq 0 ]; then

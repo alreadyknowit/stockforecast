@@ -105,6 +105,8 @@ def test_xs_and_sector_flags_match_the_specified_lists() -> None:
     assert xs == valuation | growth | {
         "ret_4w", "ret_12w", "ret_52w", "mom_12_1", "vol_63d", "beta_252d", "rsi_14",
         "net_debt_to_ebitda", "roe_ttm", "accruals_ratio",
+        "earnings_reaction_abn", "form4_activity_ratio", "filing_8k_activity_ratio",
+        "news_tone_4w", "news_volume_ratio_1w_13w",
     }
     assert {f"xs_rank__{name}" for name in xs} | {f"xs_sector_diff__{n}" for n in sector} == {
         name for name, spec in REGISTRY.items() if spec.module == "xs"

@@ -24,7 +24,9 @@ class FeatureSpec:
 
 
 GLOBAL_MODULES = frozenset({"macro", "fed", "market"})
-TICKER_MODULES = frozenset({"technical", "fundamental", "valuation", "technical_rel"})
+TICKER_MODULES = frozenset(
+    {"technical", "fundamental", "valuation", "technical_rel", "events", "news"}
+)
 XS_MODULE = "xs"
 ALL_MODULES = GLOBAL_MODULES | TICKER_MODULES | {XS_MODULE}
 GLOBAL_TICKER = "*"

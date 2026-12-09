@@ -49,6 +49,9 @@ class TickerConfig(BaseModel):
     ticker: str
     sector: str
     sector_etf: str
+    # Optional company names matched as whole words (case-insensitive) when
+    # deciding whether a news headline is about this ticker.
+    aliases: list[str] = Field(default_factory=list)
 
 
 class ResolvedConfig(BaseModel):

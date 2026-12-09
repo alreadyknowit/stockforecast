@@ -3,6 +3,7 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -86,3 +87,23 @@ def grid_trading_date(friday: date, trading_dates: list[date]) -> date:
     if index < 0:
         raise ValueError(f"No trading date on or before {friday}")
     return ordered_dates[index]
+
+
+def session_close_utc(
+    day: date, close_time: str = "16:00", market_timezone: str = "America/New_York"
+) -> datetime:
+    """Return a session's closing time in UTC, honoring the exchange's DST rules.
+
+    16:00 America/New_York is 21:00 UTC in winter (EST) and 20:00 UTC in summer (EDT).
+    """
+    hour, minute = (int(part) for part in close_time.split(":"))
+    local = datetime.combine(day, time(hour, minute), tzinfo=ZoneInfo(market_timezone))
+    return local.astimezone(timezone.utc)
+
+
+def next_weekday(day: date) -> date:
+    """Return the next Monday-to-Friday date after a day (holidays are not known here)."""
+    candidate = day + timedelta(days=1)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate

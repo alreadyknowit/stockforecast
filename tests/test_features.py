@@ -865,9 +865,21 @@ def test_future_poisoning_leaves_every_registered_feature_identical(
     assert poison["poisoned_rows"] > 0 and poison["future_splits"] == 1
     assert set(before) == set(REGISTRY)
     assert {spec.module for spec in REGISTRY.values()} == {
-        "technical", "fundamental", "valuation", "technical_rel", "macro", "fed", "market", "xs"
+        "technical", "fundamental", "valuation", "technical_rel", "macro", "fed", "market", "xs",
+        "events", "news",
     }
-    not_ok = {name: value.reason for name, value in before.items() if value.status != "OK"}
+    # events/news have their own fixtures (tests/test_events_news.py); this fixture
+    # stores no filing/news ledger, so they are NULL here but still compared below.
+    events_news = {
+        name for name, spec in REGISTRY.items()
+        if spec.module in {"events", "news"}
+        or (spec.base_feature and REGISTRY[spec.base_feature].module in {"events", "news"})
+    }
+    not_ok = {
+        name: value.reason
+        for name, value in before.items()
+        if value.status != "OK" and name not in events_news
+    }
     assert not not_ok, not_ok
     for name in REGISTRY:
         assert _same(before[name], after[name]), name
@@ -963,14 +975,22 @@ def test_feature_cli_smoke(
     assert listed.exit_code == 0, listed.stdout
     assert "dcf_log_ratio" in listed.stdout and "ret_1w" not in listed.stdout
 
-    ticker_count = sum(spec.module in TICKER_MODULES for spec in REGISTRY.values())
+    old_modules = (TICKER_MODULES | GLOBAL_MODULES) - {"events", "news"}
+    ticker_count = sum(
+        spec.module in TICKER_MODULES - {"events", "news"} for spec in REGISTRY.values()
+    )
     global_count = sum(spec.module in GLOBAL_MODULES for spec in REGISTRY.values())
     xs_count = sum(spec.module == "xs" for spec in REGISTRY.values())
-    built = runner.invoke(cli.app, ["features", "build", "--as-of", "2025-06-27"])
+    modules_option = ["--modules", ",".join(sorted(old_modules))]
+    built = runner.invoke(
+        cli.app, ["features", "build", "--as-of", "2025-06-27", *modules_option]
+    )
     assert built.exit_code == 0, built.stdout
     assert f"{FIXTURE_TICKER}: OK={ticker_count} MISSING=0" in built.stdout
     assert f"GLOBAL: OK={global_count} MISSING=0" in built.stdout
-    rebuilt = runner.invoke(cli.app, ["features", "build", "--as-of", "2025-06-27"])
+    rebuilt = runner.invoke(
+        cli.app, ["features", "build", "--as-of", "2025-06-27", *modules_option]
+    )
     assert rebuilt.exit_code == 0, rebuilt.stdout
     with Store(data_dir, read_only=True) as store:
         assert len(store.read_feature_values(ticker=FIXTURE_TICKER)) == ticker_count

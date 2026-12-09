@@ -95,3 +95,72 @@ the same sector's median; NULL when the sector has fewer than
 - `sector_rel` flag: earnings_yield, fcf_yield, ev_to_ebitda_ttm,
   ev_to_sales_ttm, ps_ttm, pb, dcf_log_ratio, rev_ttm_growth_yoy,
   op_margin_ttm, gross_margin_ttm.
+
+## Events and news features
+
+Install the optional FinBERT extra with `pip install -e ".[news]"` (adds
+`transformers` and CPU `torch`; not core dependencies). The only network access
+of these modules is the one-time download of `ProsusAI/finbert` at the exact
+commit pinned in `configs/features.yaml` (`news.model_revision`).
+
+### `events` (inputs: `edgar_filing`, `price_daily`)
+
+- The time of an 8-K or Form 4 is its `available_time` (SEC acceptance time).
+  `event_time` (report or transaction date) is never used to decide visibility
+  or to place a filing in a window. Windows are `(as_of - N days, as_of]`.
+- Items come from the stored `value_text` JSON; the form comes from the field
+  prefix. Item groups live in `configs/features.yaml` (`events.item_groups`):
+  earnings 2.02; leadership 5.02; material 1.01-1.03, 2.01, 2.03-2.06,
+  3.01-3.03, 4.01, 4.02, 5.01; red_flag 1.03, 3.01, 4.01, 4.02. Items 9.01,
+  5.07, 7.01, 8.01 belong to no group but still count in the total 8-K
+  activity features.
+- **Amendments (8-K/A, 4/A) are excluded from every count** and are never
+  used as earnings events (an amendment restates an earlier filing).
+  `features events-show TICKER [--since DATE]` lists every 8-K and 8-K/A with
+  its items, groups, and whether it counts, plus Form 4 counts per quarter.
+- **Zero versus NULL**: a count or ratio is 0 only if the coverage ledger is OK
+  for that dataset and ticker over the whole window; any MISSING, ERROR, or
+  never-attempted part makes the value NULL with a reason naming the range.
+- `earnings_reaction_abn`: d1 is the first session (from visible SPY dates)
+  whose 16:00 America/New_York close (DST-aware, `calendar_utils`) is after the
+  8-K's acceptance; d0 the session before, d2 the session after. If d2 has not
+  closed by as_of, the previous 2.02 event is used. NULL if that event is older
+  than 120 days or any of the four adjusted closes is not visible.
+- **Form 4 features measure filing activity only**, not net insider buying or
+  selling: transaction detail (direction, shares, price) is not stored.
+
+### `news` (inputs: `news_company`, `news_sentiment`)
+
+- `features score-news --tickers T [--batch-size 64] [--limit N]` scores the
+  stored headline (only the headline) of every visible item not yet scored for
+  the configured revision and writes the derived table `news_sentiment`
+  (`ticker, news_id, model_id, model_revision, p_positive, p_negative,
+  p_neutral, label, scored_at`; key `(ticker, news_id, model_revision)`). It is
+  rebuildable and idempotent: a second run scores 0 items. The table stores no
+  time used for visibility; features join it to the news observation selected
+  by that observation's `available_time`. `scored_at` is audit information only.
+- Dedupe: identical headlines (lowercased, whitespace collapsed) for the same
+  ticker within 3 days count once (the earliest is kept). Relevance: the
+  headline contains the ticker or an alias from `configs/tickers.yaml`
+  (`aliases`, optional) as a whole word, case-insensitive ("Applebee's" is not
+  Apple). Item tone s = p_positive - p_negative; a visible but unscored relevant
+  item makes the tone features NULL ("N headlines not scored; run features
+  score-news").
+- **News history start versus the ledger.** The ledger can be OK before the
+  first stored article: for AAPL the ledger is OK from 2025-11-28 (the provider
+  answered with empty windows) but the first stored article is 2025-12-11 (the
+  free plan serves no older history). Counting those empty days would turn
+  "unknown" into a false low count. So `news_history_start(ticker, as_of)` is
+  the earliest `available_time` among visible news rows, and every news feature
+  whose window starts before it is NULL with reason
+  `window starts <date>, news history starts <date>`; with no visible news row
+  the reason is `no news history visible`. The ledger rule (zero versus NULL)
+  applies in addition.
+
+### Leak check
+
+`features leak-check` also rewrites every future `edgar_filing` row with the
+red-flag, material, leadership, and earnings items, rewrites every future
+headline, adds one synthetic future 8-K, Form 4, and headline per key with a
+past `event_time`, and flips the `news_sentiment` scores of future items. The
+events and news features must not change.

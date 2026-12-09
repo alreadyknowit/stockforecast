@@ -11,6 +11,7 @@ import pandas as pd
 import typer
 
 from stockforecast import __version__
+from stockforecast.asof import AsOfPanel, news_items_to_score
 from stockforecast.asof.report import (
     availability_none_summary,
     availability_report,
@@ -27,9 +28,11 @@ from stockforecast.calendar_utils import (
     weekly_grid,
 )
 from stockforecast.features.cross_section import compute_cross_section
+from stockforecast.features.events import parse_filings
 from stockforecast.features.fundamental import compute_fundamentals
 from stockforecast.features.macro import fred_series_titles
 from stockforecast.features.registry import feature_registry, load_feature_config
+from stockforecast.features.sentiment import FinbertScorer, score_news
 from stockforecast.features.service import (
     FeatureService,
     global_rows_for_storage,
@@ -1218,7 +1221,10 @@ def report_availability(
 
 
 BUILD_MODULES = sorted(TICKER_MODULES | GLOBAL_MODULES)
-XS_BASE_MODULES = ("fundamental", "technical", "valuation")
+# Leak-check poison: every red-flag, material, leadership, and earnings item at once.
+LEAK_CHECK_FILING_ITEMS = ["1.01", "1.03", "2.02", "3.01", "4.01", "4.02", "5.02"]
+LEAK_CHECK_HEADLINE = "POISONED FUTURE HEADLINE plunges on fraud probe"
+XS_BASE_MODULES = ("events", "fundamental", "news", "technical", "valuation")
 
 
 def _feature_modules(value: str | None, allowed: set[str] | frozenset[str]) -> set[str]:
@@ -1396,7 +1402,11 @@ def features_build(
                 store.connection.execute("BEGIN TRANSACTION")
             for grid_date, cutoff in grid:
                 computation = service.compute(
-                    ticker, cutoff, ticker_config.sector, sector_etf=ticker_config.sector_etf
+                    ticker,
+                    cutoff,
+                    ticker_config.sector,
+                    sector_etf=ticker_config.sector_etf,
+                    aliases=getattr(ticker_config, "aliases", None),
                 )
                 feature_rows = rows_for_storage(
                     ticker, grid_date, cutoff, computation, ticker_modules, run_id
@@ -1671,6 +1681,7 @@ def features_explain(
                 cutoff,
                 ticker_config.sector,
                 sector_etf=ticker_config.sector_etf,
+                aliases=getattr(ticker_config, "aliases", None),
             ).values[feature]
     typer.echo(f"Ticker: {'* (global feature)' if spec.is_global else ticker.upper()}")
     typer.echo(f"As of: {cutoff.isoformat()}")
@@ -1714,6 +1725,9 @@ def features_leak_check(
             shutil.copy2(wal, copy_dir / wal.name)
         with Store(copy_dir) as poisoned_store:
             poison = poisoned_store.poison_observations_after(cutoff)
+            events_news_poison = poisoned_store.poison_events_and_news_after(
+                cutoff, items=LEAK_CHECK_FILING_ITEMS, headline=LEAK_CHECK_HEADLINE
+            )
         with Store(copy_dir, read_only=True) as store:
             poisoned = _all_values(FeatureService(store), ticker_config, tickers, cutoff)
     differences = []
@@ -1735,6 +1749,15 @@ def features_leak_check(
     typer.echo(
         f"Future splits poisoned: {poison['future_splits']} "
         f"(older price rows rescaled to match: {poison['rescaled_price_rows']})"
+    )
+    typer.echo(
+        "Future filings rewritten with items "
+        f"{','.join(LEAK_CHECK_FILING_ITEMS)}: {events_news_poison['future_filings_rewritten']}; "
+        f"future headlines rewritten: {events_news_poison['future_headlines_rewritten']}; "
+        f"synthetic future filings/headlines added: "
+        f"{events_news_poison['synthetic_future_rows']}; "
+        f"future news_sentiment scores flipped: "
+        f"{events_news_poison['future_sentiment_rows_changed']}"
     )
     typer.echo(
         f"Features compared: {len(original)} ("
@@ -1845,6 +1868,138 @@ def features_check_splits(ticker: str) -> None:
                 f"{number(before, 'shares_actual')} | {number(after, 'shares_actual')} | "
                 f"{number(before, 'value')} | {number(after, 'value')} | {change} | {result}"
             )
+
+
+@features_app.command("events-show")
+def features_events_show(
+    ticker: str,
+    since: str | None = typer.Option(
+        None, "--since", help="Only filings available on or after this date (YYYY-MM-DD)."
+    ),
+) -> None:
+    """List stored 8-K / 8-K/A filings with items and groups, plus Form 4 counts per quarter."""
+    symbol = ticker.upper()
+    try:
+        since_day = date.fromisoformat(since) if since else None
+    except ValueError as error:
+        raise typer.BadParameter("--since must be YYYY-MM-DD", param_hint="--since") from error
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    config = load_feature_config()["events"]
+    now = datetime.now(timezone.utc)
+    with Store(data_dir, read_only=True) as store:
+        rows = AsOfPanel(store, "ticker", "edgar_filing", symbol).at(now)
+    filings = [
+        item for item in parse_filings(rows, config)
+        if since_day is None or item.available_time.date() >= since_day
+    ]
+    form_8k, form_4 = str(config["form_8k"]), str(config["form_4"])
+    ignored = {str(item) for item in config["ignored_items"]}
+    eight_k = [item for item in filings if item.form in {form_8k, f"{form_8k}/A"}]
+    suffix = f" since {since_day}" if since_day else ""
+    typer.echo(f"{symbol}: {len(eight_k)} 8-K/8-K/A filing(s){suffix}")
+    typer.echo("available_time (UTC) | form | accession | items | groups | counts")
+    for item in eight_k:
+        groups = ",".join(item.groups) or "-"
+        if item.amended:
+            counts = "no (amendment)"
+        elif not item.items_known:
+            counts = "yes (items unreadable)"
+        elif item.groups:
+            counts = "yes"
+        elif set(item.items) <= ignored:
+            counts = "total only (ignored items)"
+        else:
+            counts = "total only"
+        typer.echo(
+            f"{item.available_time.strftime('%Y-%m-%d %H:%M:%S')} | {item.form} | "
+            f"{item.accession} | {','.join(item.items) or '-'} | {groups} | {counts}"
+        )
+    quarters: Counter[str] = Counter()
+    amended: Counter[str] = Counter()
+    for item in filings:
+        if item.form not in {form_4, f"{form_4}/A"}:
+            continue
+        stamp = item.available_time
+        label = f"{stamp.year}Q{(stamp.month - 1) // 3 + 1}"
+        (amended if item.amended else quarters)[label] += 1
+    typer.echo("Form 4 filings per quarter (by available_time; amendments excluded): " + (
+        ", ".join(
+            f"{label}={quarters[label]}" + (f" (+{amended[label]} 4/A)" if amended[label] else "")
+            for label in sorted(quarters.keys() | amended.keys())
+        ) or "none"
+    ))
+
+
+def _news_scorer(model_id: str, revision: str, batch_size: int, max_length: int) -> object:
+    """Build the real FinBERT scorer (tests replace this function with a fake)."""
+    return FinbertScorer(model_id, revision, batch_size=batch_size, max_length=max_length)
+
+
+@features_app.command("score-news")
+def features_score_news(
+    tickers: str | None = typer.Option(None, "--tickers", help="Comma-separated tickers."),
+    batch_size: int | None = typer.Option(None, "--batch-size", min=1),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Score at most N items."),
+) -> None:
+    """Score unscored visible headlines with the pinned FinBERT revision (derived table)."""
+    resolved = load_settings()
+    selected = _configured_feature_tickers(resolved, tickers)
+    data_dir = _store_dir_or_fail(resolved)
+    settings = load_feature_config()
+    config = settings["news"]
+    size = int(batch_size or config["batch_size"])
+    scorer = None
+    with Store(data_dir) as store:
+        for item in selected:
+            symbol = item.ticker.upper()
+            pending = news_items_to_score(
+                store, symbol, str(config["model_revision"]), datetime.now(timezone.utc)
+            )
+            if not pending.empty and scorer is None:
+                scorer = _news_scorer(
+                    str(config["model_id"]), str(config["model_revision"]), size,
+                    int(config["max_length"]),
+                )
+            summary = score_news(
+                store,
+                symbol,
+                scorer if scorer is not None else _NoPendingScorer(config),
+                settings,
+                limit=limit,
+            )
+            typer.echo(f"{symbol}: items scored: {summary.items_scored}")
+            typer.echo(f"  seconds taken: {summary.seconds:.1f}")
+            typer.echo(f"  model: {summary.model_id} revision {summary.model_revision}")
+            typer.echo(
+                "  label distribution (this run): "
+                + (", ".join(f"{k}={v}" for k, v in sorted(summary.labels.items())) or "none")
+            )
+            typer.echo(
+                "  label distribution (all stored for this revision): "
+                + (
+                    ", ".join(f"{k}={v}" for k, v in sorted(summary.stored_labels.items()))
+                    or "none"
+                )
+            )
+            source = "scored now" if summary.samples_from_this_run else "already stored"
+            typer.echo(f"  {len(summary.samples)} sampled headlines ({source}):")
+            for sample in summary.samples:
+                typer.echo(
+                    f"    pos={sample['p_positive']:.3f} neg={sample['p_negative']:.3f} "
+                    f"neu={sample['p_neutral']:.3f} [{sample['label']}] {sample['headline']}"
+                )
+
+
+class _NoPendingScorer:
+    """Stands in when nothing needs scoring, so the model is never downloaded or loaded."""
+
+    def __init__(self, config: dict[str, object]) -> None:
+        self.model_id = str(config["model_id"])
+        self.model_revision = str(config["model_revision"])
+
+    def score(self, texts: list[str]) -> list[tuple[float, float, float]]:
+        raise RuntimeError("no headlines were expected to need scoring")
 
 
 def grid_as_of_any(day: date) -> datetime:
