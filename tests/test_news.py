@@ -144,6 +144,70 @@ def test_second_successful_fetch_skips_covered_windows(temporary_store: Store) -
     assert len(fake.calls) == 1
 
 
+def test_windows_older_than_history_limit_are_missing_without_a_request(
+    temporary_store: Store,
+) -> None:
+    fake = FixtureNewsClient([article(17, when=datetime(2025, 3, 3, 12, tzinfo=UTC))])
+    today = date(2025, 3, 10)
+
+    summary = fetch_news(
+        temporary_store,
+        ["AAPL"],
+        date(2025, 1, 1),
+        date(2025, 3, 3),
+        fake,
+        window_days=14,
+        max_history_days=30,
+        today=today,
+    )[0]
+
+    # Only windows ending within 30 days of today are requested.
+    assert fake.calls and all((today - end).days <= 30 for _, _, end in fake.calls)
+    rows = temporary_store.connection.execute(
+        "SELECT range_start, range_end, status, reason FROM coverage "
+        "WHERE dataset = ? AND reason LIKE 'older than%' ORDER BY range_start",
+        [NEWS_DATASET],
+    ).fetchall()
+    assert rows and all(status == "MISSING" for _, _, status, _ in rows)
+    assert all((today - end).days > 30 for _, end, _, _ in rows)
+    assert rows[0][3] == "older than provider free history (news_max_history_days=30)"
+    assert summary.windows_missing >= len(rows)
+    assert rows[0][0] == date(2025, 1, 1)
+
+
+def test_history_limit_leaves_existing_ledger_rows_untouched(temporary_store: Store) -> None:
+    fake = FixtureNewsClient([article(17)])
+    fetch_news(temporary_store, ["AAPL"], date(2025, 2, 3), date(2025, 2, 3), fake)
+    before = temporary_store.connection.execute(
+        "SELECT status, reason FROM coverage WHERE dataset = ?", [NEWS_DATASET]
+    ).fetchall()
+
+    again = fetch_news(
+        temporary_store, ["AAPL"], date(2025, 2, 3), date(2025, 2, 3), fake,
+        max_history_days=1, today=date(2026, 1, 1),
+    )[0]
+
+    after = temporary_store.connection.execute(
+        "SELECT status, reason FROM coverage WHERE dataset = ?", [NEWS_DATASET]
+    ).fetchall()
+    assert again.nothing_to_fetch
+    assert before == after == [("OK", None)]
+    assert len(fake.calls) == 1
+
+
+def test_fetch_news_reports_progress_once_per_ticker(temporary_store: Store) -> None:
+    fake = FixtureNewsClient(lambda ticker, start, end: [article(len(fake.calls))])
+    seen: list[tuple[str, int]] = []
+
+    fetch_news(
+        temporary_store, ["AAPL", "MSFT"], date(2025, 2, 1), date(2025, 2, 28), fake,
+        window_days=7, progress=lambda name, count: seen.append((name, count)),
+    )
+
+    assert [name for name, _ in seen] == ["AAPL", "MSFT"]
+    assert all(count >= 1 for _, count in seen)
+
+
 def test_items_missing_required_fields_are_skipped_and_counted(temporary_store: Store) -> None:
     malformed = [
         {"headline": "No id", "datetime": 1738585800},
@@ -659,6 +723,7 @@ def test_dry_run_prints_windows_without_creating_store(tmp_path: Path, monkeypat
             data_dir=tmp_path / "data",
             news_window_days=14,
             news_lookback_days_before_grid=0,
+            news_max_history_days=100_000,
             warmup_weeks=0,
             window_weeks=0,
         ),

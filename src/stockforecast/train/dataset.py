@@ -46,12 +46,12 @@ META_COLUMNS = [
     "sector_etf",
     "base_day",
     "base_close",
-    "base_adj_close",
+    "base_tr_index",
     "target_week_start",
     "target_week_end",
     "target_days",
-    "target_adj_close",
-    "avg_adj_close",
+    "target_tr_index",
+    "avg_tr_index",
     *TARGET_COLUMNS,
     "label_available_time",
     "label_status",
@@ -193,21 +193,27 @@ def build_dataset(
     latest_price_time = latest_available_time(store, "global", "price_daily", "SPY", "close")
     if latest_price_time is None:
         raise DatasetError("no stored SPY prices; run `python -m stockforecast fetch prices`")
-    spy = PriceSeries.from_rows(
-        "SPY", AsOfPanel(store, "global", "price_daily", "SPY").at(latest_price_time)
-    )
     spy_ledger = LedgerView(store, "global", "price_daily", "SPY")
+    spy = PriceSeries.from_panel(
+        AsOfPanel(store, "global", "price_daily", "SPY"), latest_price_time, ledger=spy_ledger
+    )
+    calendar = spy.trading_days()
     horizon = settings.horizon_weeks
     records: list[dict[str, Any]] = []
     for item in tickers:
         symbol = item.ticker.upper()
-        stock = PriceSeries.from_rows(
-            symbol, AsOfPanel(store, "ticker", "price_daily", symbol).at(latest_price_time)
+        stock = PriceSeries.from_panel(
+            AsOfPanel(store, "ticker", "price_daily", symbol),
+            latest_price_time,
+            calendar,
+            LedgerView(store, "ticker", "price_daily", symbol),
         )
         sector = (
-            PriceSeries.from_rows(
-                item.sector_etf,
-                AsOfPanel(store, "sector", "price_daily", item.sector_etf).at(latest_price_time),
+            PriceSeries.from_panel(
+                AsOfPanel(store, "sector", "price_daily", item.sector_etf.upper()),
+                latest_price_time,
+                calendar,
+                LedgerView(store, "sector", "price_daily", item.sector_etf.upper()),
             )
             if item.sector_etf
             else None
@@ -369,7 +375,7 @@ def load_latest(data_dir: Path) -> LoadedDataset:
     frame["target_days"] = frame["target_days"].map(
         lambda days: None if days is None else [_as_date(day) for day in days]
     )
-    frame["target_adj_close"] = frame["target_adj_close"].map(
+    frame["target_tr_index"] = frame["target_tr_index"].map(
         lambda values: None if values is None else [None if pd.isna(v) else v for v in values]
     )
     manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))

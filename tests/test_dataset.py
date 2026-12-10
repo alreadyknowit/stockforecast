@@ -47,12 +47,34 @@ def _weekdays(start: date, end: date, holidays: tuple[date, ...] = ()) -> list[d
     return days
 
 
-def _series(symbol: str, prices: dict[date, float], closes: dict[date, float] | None = None):
-    series = PriceSeries(symbol)
-    series.adj_close = dict(prices)
-    series.close = dict(closes if closes is not None else prices)
-    series.fetched_at = {day: FETCHED for day in prices}
-    return series
+def _long_rows(
+    closes: dict[date, float],
+    dividends: dict[date, float] | None = None,
+    splits: dict[date, float] | None = None,
+    fetched: dict[date, datetime] | None = None,
+) -> pd.DataFrame:
+    rows = []
+    for field, values in (("close", closes), ("dividend", dividends), ("split_ratio", splits)):
+        for day, value in (values or {}).items():
+            rows.append(
+                {
+                    "field": field,
+                    "event_time": day,
+                    "value_num": value,
+                    "fetched_at": (fetched or {}).get(day, FETCHED),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _series(
+    symbol: str,
+    closes: dict[date, float],
+    dividends: dict[date, float] | None = None,
+    splits: dict[date, float] | None = None,
+    fetched: dict[date, datetime] | None = None,
+) -> PriceSeries:
+    return PriceSeries.from_rows(symbol, _long_rows(closes, dividends, splits, fetched))
 
 
 def _calendar() -> list[date]:
@@ -81,7 +103,7 @@ def test_holiday_week_averages_the_four_trading_days() -> None:
     assert row["base_day"] == grid_date
     assert row["target_days"] == target_days
     assert row["target_week_start"] == date(2025, 9, 1)
-    assert row["avg_adj_close"] == pytest.approx(113.0)
+    assert row["avg_tr_index"] / row["base_tr_index"] == pytest.approx(1.13)
     assert row["y_total"] == pytest.approx(math.log(1.13))
     assert row["y_spy"] == pytest.approx(math.log(1.05))
     assert row["y_sector"] == pytest.approx(math.log(1.10))
@@ -104,7 +126,7 @@ def test_one_missing_stock_price_in_target_week_makes_all_targets_missing() -> N
     assert row["label_status"] == MISSING
     assert "2025-09-17" in row["label_reason"]
     assert all(row[name] is None for name in ("y_total", "y_spy", "y_sector", "y_excess"))
-    assert row["y_sector_excess"] is None and row["avg_adj_close"] is None
+    assert row["y_sector_excess"] is None and row["avg_tr_index"] is None
 
 
 def test_base_day_falls_back_to_thursday_when_friday_is_a_holiday() -> None:
@@ -138,13 +160,10 @@ def test_dividend_inside_horizon_gives_total_return() -> None:
     raw = {day: (100.0 if day < ex_date else 98.0) for day in days}
     target_week = _weekdays(date(2025, 9, 15), date(2025, 9, 19))
     raw.update({day: 105.0 for day in target_week})
-    # Provider adjustment: closes before the ex-date scale by (1 - dividend / prior close).
-    factor = 1.0 - dividend / 100.0
-    adj = {day: value * factor if day < ex_date else value for day, value in raw.items()}
     row = compute_target(
         date(2025, 6, 27),
         12,
-        _series("FIXT", adj, raw),
+        _series("FIXT", raw, dividends={ex_date: dividend}),
         _series("SPY", {day: 1.0 for day in days}),
         None,
         LATE,
@@ -155,32 +174,54 @@ def test_dividend_inside_horizon_gives_total_return() -> None:
     assert row["base_close"] == 100.0  # raw close stays raw for the price forecast
 
 
-def test_split_inside_horizon_does_not_create_a_jump() -> None:
+def test_split_between_two_fetches_does_not_create_a_jump() -> None:
     days = _calendar()
     split_day = date(2025, 8, 4)
-    raw = {day: (100.0 if day < split_day else 50.0) for day in days}  # 2-for-1 split
-    adj = {day: 50.0 for day in days}  # split-adjusted basis
+    # Rows before the split were stored by a fetch made before it (old share basis);
+    # later rows by a fetch after it (new basis). The split row converts them.
+    raw = {day: (100.0 if day < split_day else 50.0) for day in days}
+    early = datetime.combine(split_day - timedelta(days=3), time(22), tzinfo=timezone.utc)
+    fetched = {day: (early if day < split_day else FETCHED) for day in days}
     row = compute_target(
         date(2025, 6, 27),
         12,
-        _series("FIXT", adj, raw),
+        _series("FIXT", raw, splits={split_day: 2.0}, fetched=fetched),
         _series("SPY", {day: 1.0 for day in days}),
         None,
         LATE,
     )
+    assert row["label_status"] == OK
     assert row["y_total"] == pytest.approx(0.0)
     assert row["base_close"] == 100.0
 
 
-def test_adj_close_from_different_fetches_is_missing() -> None:
+def test_rows_from_different_fetches_chain_together() -> None:
     days = _calendar()
-    stock = _series("FIXT", {day: 100.0 for day in days})
-    stock.fetched_at[date(2025, 9, 19)] = FETCHED + timedelta(days=30)
-    row = compute_target(
-        date(2025, 6, 27), 12, stock, _series("SPY", {day: 1.0 for day in days}), None, LATE
+    stock = {day: 100.0 + index for index, day in enumerate(days)}
+    single = compute_target(
+        date(2025, 6, 27), 12, _series("FIXT", stock), _series("SPY", {d: 1.0 for d in days}),
+        None, LATE,
     )
-    assert row["label_status"] == MISSING
-    assert "different fetches" in row["label_reason"]
+    later = {day: FETCHED + timedelta(days=30) for day in days if day >= date(2025, 9, 1)}
+    split_fetch = compute_target(
+        date(2025, 6, 27), 12, _series("FIXT", stock, fetched=later),
+        _series("SPY", {d: 1.0 for d in days}), None, LATE,
+    )
+    assert single["label_status"] == split_fetch["label_status"] == OK
+    assert split_fetch["y_total"] == pytest.approx(single["y_total"], abs=1e-15)
+
+
+def test_missing_trading_day_between_base_and_target_is_missing_with_gap() -> None:
+    days = _calendar()
+    hole = date(2025, 8, 6)
+    stock = {day: 100.0 for day in days if day != hole}
+    calendar = list(days)
+    series = PriceSeries.from_rows("FIXT", _long_rows(stock), calendar=calendar)
+    row = compute_target(
+        date(2025, 6, 27), 12, series, _series("SPY", {d: 1.0 for d in days}), None, LATE
+    )
+    assert row["label_status"] == MISSING and row["y_total"] is None
+    assert "chain broken" in row["label_reason"] and str(hole) in row["label_reason"]
 
 
 # --------------------------------------------------------------------------- tiers and groups

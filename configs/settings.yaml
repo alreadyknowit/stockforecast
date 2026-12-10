@@ -14,3 +14,4 @@ macro_history_days_before_grid: 800
 finnhub_max_requests_per_minute: 30
 news_lookback_days_before_grid: 28
 news_window_days: 14
+news_max_history_days: 400

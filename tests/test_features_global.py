@@ -324,7 +324,7 @@ def test_spf_mapping_reads_current_and_next_quarter_suffixes(tmp_path: Path) -> 
 
 
 def _frame(days: list[date], adj: list[float]) -> pd.DataFrame:
-    return pd.DataFrame({"event_time": days, "adj_close": adj, "close": adj})
+    return pd.DataFrame({"event_time": days, "close": adj, "tr_index": adj})
 
 
 def test_market_features_hand_checked() -> None:

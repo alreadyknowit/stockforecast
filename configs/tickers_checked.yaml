@@ -1,0 +1,984 @@
+# universe check 2026-12-10 of tickers_proposed.yaml: kept 193, removed 7: MASI (no_cik: ticker not found in the SEC ticker map; stale: no daily prices since 2023-10-06); MMC (no_cik: ticker not found in the SEC ticker map; stale: no daily prices since 2023-10-06); NAVI (no_annual_report: CIK 0002152623 has no 10-K/20-F/40-F yet (new registrant, e.g. a holding-company reorganization; older filings sit under the predecessor CIK)); LANC (no_cik: ticker not found in the SEC ticker map; stale: no daily prices since 2023-10-06); XOM (no_annual_report: CIK 0002115436 has no 10-K/20-F/40-F yet (new registrant, e.g. a holding-company reorganization; older filings sit under the predecessor CIK)); HLX (no_cik: ticker not found in the SEC ticker map; too_new: first price 2026-09-01 is after first grid week 2023-10-20; stale: last price 2026-09-01 is 100 days old); AVY (stale: no daily prices since 2023-10-06)
+# Proposed universe: 200 US stocks, 11 sectors, large / mid / small caps in every sector.
+# Rules used: single share class only (multi-class companies such as GOOGL, META, BRK, V break the
+# market-cap calculation); files 10-K/10-Q (no foreign 20-F filers); listed before 2022;
+# no deal announced to delist them as of mid-2026; tickers that are not common English words
+# or single letters (they confuse news relevance matching). `universe check` verifies the rest.
+# NVDA, AVGO, WMT and CMG split in 2024: they exercise the split handling.
+# The size of each company is a comment only; the code does not read it.
+# --- Technology (19) ---
+- ticker: AAPL
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Apple"]
+  # size: large
+- ticker: MSFT
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Microsoft"]
+  # size: large
+- ticker: NVDA
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Nvidia"]
+  # size: large
+- ticker: AVGO
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Broadcom"]
+  # size: large
+- ticker: ORCL
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Oracle"]
+  # size: large
+- ticker: CRM
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Salesforce"]
+  # size: large
+- ticker: ADBE
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Adobe"]
+  # size: large
+- ticker: AMD
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Advanced Micro Devices"]
+  # size: large
+- ticker: FFIV
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["F5"]
+  # size: mid
+- ticker: AKAM
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Akamai"]
+  # size: mid
+- ticker: TER
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Teradyne"]
+  # size: mid
+- ticker: JBL
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Jabil"]
+  # size: mid
+- ticker: MANH
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Manhattan Associates"]
+  # size: mid
+- ticker: TYL
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Tyler Technologies"]
+  # size: mid
+- ticker: ZBRA
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Zebra Technologies", "Zebra"]
+  # size: mid
+- ticker: QLYS
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Qualys"]
+  # size: small
+- ticker: PLXS
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Plexus"]
+  # size: small
+- ticker: DIOD
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Diodes"]
+  # size: small
+- ticker: CVLT
+  sector: Technology
+  sector_etf: XLK
+  aliases: ["Commvault"]
+  # size: small
+# --- Communication Services (18) ---
+- ticker: NFLX
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Netflix"]
+  # size: large
+- ticker: VZ
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Verizon"]
+  # size: large
+- ticker: DIS
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Disney"]
+  # size: large
+- ticker: TMUS
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["T-Mobile"]
+  # size: large
+- ticker: TTWO
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Take-Two"]
+  # size: large
+- ticker: OMC
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Omnicom"]
+  # size: large
+- ticker: LYV
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Live Nation"]
+  # size: large
+- ticker: MTCH
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Match Group"]
+  # size: mid
+- ticker: NXST
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Nexstar"]
+  # size: mid
+- ticker: IRDM
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Iridium"]
+  # size: mid
+- ticker: LUMN
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Lumen"]
+  # size: mid
+- ticker: CNK
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Cinemark"]
+  # size: mid
+- ticker: ZD
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Ziff Davis"]
+  # size: mid
+- ticker: YELP
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Yelp"]
+  # size: small
+- ticker: CARS
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Cars.com"]
+  # size: small
+- ticker: SHEN
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Shenandoah Telecommunications"]
+  # size: small
+- ticker: CABO
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Cable One"]
+  # size: small
+- ticker: GOGO
+  sector: Communication Services
+  sector_etf: XLC
+  aliases: ["Gogo"]
+  # size: small
+# --- Health Care (18) ---
+- ticker: JNJ
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Johnson & Johnson", "J&J"]
+  # size: large
+- ticker: LLY
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Eli Lilly", "Lilly"]
+  # size: large
+- ticker: UNH
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["UnitedHealth"]
+  # size: large
+- ticker: MRK
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Merck"]
+  # size: large
+- ticker: ABT
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Abbott"]
+  # size: large
+- ticker: TMO
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Thermo Fisher"]
+  # size: large
+- ticker: AMGN
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Amgen"]
+  # size: large
+- ticker: HSIC
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Henry Schein"]
+  # size: mid
+- ticker: DVA
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["DaVita"]
+  # size: mid
+- ticker: CRL
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Charles River"]
+  # size: mid
+- ticker: EHC
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Encompass Health"]
+  # size: mid
+- ticker: ENSG
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Ensign Group"]
+  # size: mid
+- ticker: AMN
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["AMN Healthcare"]
+  # size: small
+- ticker: NHC
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["National HealthCare"]
+  # size: small
+- ticker: CORT
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Corcept"]
+  # size: small
+- ticker: SUPN
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["Supernus"]
+  # size: small
+- ticker: ICUI
+  sector: Health Care
+  sector_etf: XLV
+  aliases: ["ICU Medical"]
+  # size: small
+# --- Financials (18) ---
+- ticker: JPM
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["JPMorgan", "JP Morgan"]
+  # size: large
+- ticker: BAC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Bank of America"]
+  # size: large
+- ticker: WFC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Wells Fargo"]
+  # size: large
+- ticker: GS
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Goldman Sachs", "Goldman"]
+  # size: large
+- ticker: AXP
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["American Express", "Amex"]
+  # size: large
+- ticker: PGR
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Progressive"]
+  # size: large
+- ticker: RJF
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Raymond James"]
+  # size: mid
+- ticker: CINF
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Cincinnati Financial"]
+  # size: mid
+- ticker: EWBC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["East West Bancorp"]
+  # size: mid
+- ticker: SEIC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["SEI Investments"]
+  # size: mid
+- ticker: AFG
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["American Financial Group"]
+  # size: mid
+- ticker: WAFD
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["WaFd"]
+  # size: small
+- ticker: SFNC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Simmons First"]
+  # size: small
+- ticker: EVTC
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Evertec"]
+  # size: small
+- ticker: HMN
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Horace Mann"]
+  # size: small
+- ticker: BANR
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Banner Financial", "Banner Bank"]
+  # size: small
+# --- Consumer Discretionary (18) ---
+- ticker: AMZN
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Amazon"]
+  # size: large
+- ticker: HD
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Home Depot"]
+  # size: large
+- ticker: MCD
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["McDonald's", "McDonalds"]
+  # size: large
+- ticker: TJX
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["TJX Companies"]
+  # size: large
+- ticker: BKNG
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Booking Holdings"]
+  # size: large
+- ticker: CMG
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Chipotle"]
+  # size: large
+- ticker: ORLY
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["O'Reilly Automotive"]
+  # size: large
+- ticker: DECK
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Deckers"]
+  # size: mid
+- ticker: TPR
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Tapestry"]
+  # size: mid
+- ticker: LKQ
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["LKQ Corp"]
+  # size: mid
+- ticker: BBY
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Best Buy"]
+  # size: mid
+- ticker: DRI
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Darden"]
+  # size: mid
+- ticker: WSM
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Williams-Sonoma"]
+  # size: mid
+- ticker: SHOO
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Steve Madden"]
+  # size: small
+- ticker: BKE
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Buckle"]
+  # size: small
+- ticker: DORM
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Dorman"]
+  # size: small
+- ticker: HELE
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["Helen of Troy"]
+  # size: small
+- ticker: LZB
+  sector: Consumer Discretionary
+  sector_etf: XLY
+  aliases: ["La-Z-Boy"]
+  # size: small
+# --- Industrials (19) ---
+- ticker: CAT
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Caterpillar"]
+  # size: large
+- ticker: HON
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Honeywell"]
+  # size: large
+- ticker: UNP
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Union Pacific"]
+  # size: large
+- ticker: RTX
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Raytheon"]
+  # size: large
+- ticker: PCAR
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Paccar"]
+  # size: large
+- ticker: LMT
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Lockheed Martin", "Lockheed"]
+  # size: large
+- ticker: WM
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Waste Management"]
+  # size: large
+- ticker: SNA
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Snap-on"]
+  # size: mid
+- ticker: RHI
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Robert Half"]
+  # size: mid
+- ticker: AYI
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Acuity"]
+  # size: mid
+- ticker: MIDD
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Middleby"]
+  # size: mid
+- ticker: GGG
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Graco"]
+  # size: mid
+- ticker: ALLE
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Allegion"]
+  # size: mid
+- ticker: ODFL
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Old Dominion"]
+  # size: mid
+- ticker: ABM
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["ABM Industries"]
+  # size: small
+- ticker: ESE
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["ESCO Technologies"]
+  # size: small
+- ticker: KAI
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Kadant"]
+  # size: small
+- ticker: MLI
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["Mueller Industries"]
+  # size: small
+- ticker: UFPT
+  sector: Industrials
+  sector_etf: XLI
+  aliases: ["UFP Technologies"]
+  # size: small
+# --- Consumer Staples (18) ---
+- ticker: PG
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Procter & Gamble", "P&G"]
+  # size: large
+- ticker: KO
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Coca-Cola", "Coca Cola"]
+  # size: large
+- ticker: PEP
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["PepsiCo", "Pepsi"]
+  # size: large
+- ticker: WMT
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Walmart"]
+  # size: large
+- ticker: MDLZ
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Mondelez"]
+  # size: large
+- ticker: CL
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Colgate-Palmolive", "Colgate"]
+  # size: large
+- ticker: GIS
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["General Mills"]
+  # size: large
+- ticker: CHD
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Church & Dwight"]
+  # size: mid
+- ticker: CLX
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Clorox"]
+  # size: mid
+- ticker: SJM
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Smucker"]
+  # size: mid
+- ticker: CPB
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Campbell's", "Campbell"]
+  # size: mid
+- ticker: CAG
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Conagra"]
+  # size: mid
+- ticker: HRL
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Hormel"]
+  # size: mid
+- ticker: JJSF
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["J&J Snack Foods"]
+  # size: small
+- ticker: WDFC
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["WD-40"]
+  # size: small
+- ticker: USNA
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["USANA"]
+  # size: small
+- ticker: ANDE
+  sector: Consumer Staples
+  sector_etf: XLP
+  aliases: ["Andersons"]
+  # size: small
+# --- Energy (18) ---
+- ticker: CVX
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Chevron"]
+  # size: large
+- ticker: OXY
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Occidental"]
+  # size: large
+- ticker: EOG
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["EOG Resources"]
+  # size: large
+- ticker: SLB
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Schlumberger"]
+  # size: large
+- ticker: PSX
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Phillips 66"]
+  # size: large
+- ticker: MPC
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Marathon Petroleum"]
+  # size: large
+- ticker: DVN
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Devon Energy", "Devon"]
+  # size: mid
+- ticker: APA
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["APA Corp"]
+  # size: mid
+- ticker: OVV
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Ovintiv"]
+  # size: mid
+- ticker: MUR
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Murphy Oil"]
+  # size: mid
+- ticker: MTDR
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Matador"]
+  # size: mid
+- ticker: RRC
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Range Resources"]
+  # size: mid
+- ticker: OII
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Oceaneering"]
+  # size: small
+- ticker: CRK
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Comstock Resources"]
+  # size: small
+- ticker: TALO
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Talos Energy"]
+  # size: small
+- ticker: DNOW
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["DNOW Inc"]
+  # size: small
+# --- Utilities (18) ---
+- ticker: NEE
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["NextEra"]
+  # size: large
+- ticker: DUK
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Duke Energy"]
+  # size: large
+- ticker: SRE
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Sempra"]
+  # size: large
+- ticker: AEP
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["American Electric Power"]
+  # size: large
+- ticker: EXC
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Exelon"]
+  # size: large
+- ticker: XEL
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Xcel Energy"]
+  # size: large
+- ticker: WEC
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["WEC Energy"]
+  # size: large
+- ticker: ATO
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Atmos Energy"]
+  # size: mid
+- ticker: PNW
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Pinnacle West"]
+  # size: mid
+- ticker: OGE
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["OGE Energy"]
+  # size: mid
+- ticker: IDA
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["IDACORP"]
+  # size: mid
+- ticker: NFG
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["National Fuel Gas"]
+  # size: mid
+- ticker: LNT
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Alliant Energy"]
+  # size: mid
+- ticker: AVA
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Avista"]
+  # size: small
+- ticker: MGEE
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["MGE Energy"]
+  # size: small
+- ticker: OTTR
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Otter Tail"]
+  # size: small
+- ticker: CWT
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["California Water Service"]
+  # size: small
+- ticker: UTL
+  sector: Utilities
+  sector_etf: XLU
+  aliases: ["Unitil"]
+  # size: small
+# --- Real Estate (18) ---
+- ticker: PLD
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Prologis"]
+  # size: large
+- ticker: AMT
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["American Tower"]
+  # size: large
+- ticker: EQIX
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Equinix"]
+  # size: large
+- ticker: SPG
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Simon Property"]
+  # size: large
+- ticker: PSA
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Public Storage"]
+  # size: large
+- ticker: CCI
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Crown Castle"]
+  # size: large
+- ticker: DLR
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Digital Realty"]
+  # size: large
+- ticker: CPT
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Camden Property"]
+  # size: mid
+- ticker: FRT
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Federal Realty"]
+  # size: mid
+- ticker: KRG
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Kite Realty"]
+  # size: mid
+- ticker: EGP
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["EastGroup"]
+  # size: mid
+- ticker: NNN
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["NNN REIT"]
+  # size: mid
+- ticker: BRX
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Brixmor"]
+  # size: mid
+- ticker: AKR
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Acadia Realty"]
+  # size: small
+- ticker: UMH
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["UMH Properties"]
+  # size: small
+- ticker: GTY
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["Getty Realty"]
+  # size: small
+- ticker: AAT
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["American Assets Trust"]
+  # size: small
+- ticker: CTRE
+  sector: Real Estate
+  sector_etf: XLRE
+  aliases: ["CareTrust"]
+  # size: small
+# --- Materials (18) ---
+- ticker: LIN
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Linde"]
+  # size: large
+- ticker: APD
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Air Products"]
+  # size: large
+- ticker: SHW
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Sherwin-Williams"]
+  # size: large
+- ticker: NEM
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Newmont"]
+  # size: large
+- ticker: ECL
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Ecolab"]
+  # size: large
+- ticker: FCX
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Freeport-McMoRan", "Freeport"]
+  # size: large
+- ticker: NUE
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Nucor"]
+  # size: large
+- ticker: RPM
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["RPM International"]
+  # size: mid
+- ticker: EMN
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Eastman Chemical"]
+  # size: mid
+- ticker: ALB
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Albemarle"]
+  # size: mid
+- ticker: RGLD
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Royal Gold"]
+  # size: mid
+- ticker: CMC
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Commercial Metals"]
+  # size: mid
+- ticker: HWKN
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Hawkins"]
+  # size: small
+- ticker: KWR
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Quaker Houghton"]
+  # size: small
+- ticker: SXT
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Sensient"]
+  # size: small
+- ticker: IOSP
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Innospec"]
+  # size: small
+- ticker: MTRN
+  sector: Materials
+  sector_etf: XLB
+  aliases: ["Materion"]
+  # size: small

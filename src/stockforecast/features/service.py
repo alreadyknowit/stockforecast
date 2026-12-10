@@ -9,7 +9,14 @@ from typing import Any
 
 import pandas as pd
 
-from stockforecast.asof import AsOfPanel, LedgerView, NewsSentimentLookup, ledger_status
+from stockforecast.asof import (
+    AsOfPanel,
+    LedgerView,
+    NewsSentimentLookup,
+    attach_index,
+    ledger_status,
+    visible_calendar,
+)
 from stockforecast.features.cross_section import compute_cross_section
 from stockforecast.features.events import compute_events
 from stockforecast.features.fed import FedInputs, SpfMapping, compute_fed, read_spf_mapping
@@ -69,6 +76,7 @@ class FeatureService:
         self.registry = feature_registry(self.settings)
         self._panels: dict[tuple[str, str, str], AsOfPanel] = {}
         self._ledger_views: dict[tuple[str, str, str], LedgerView] = {}
+        self._index_frames: dict[tuple[str, str, datetime], pd.DataFrame] = {}
         self._sentiment: dict[str, NewsSentimentLookup] = {}
         self._ledgers: dict[str, list[tuple[date, date, str, str | None]]] = {}
         doc = Path(spf_columns_doc or self.settings["fed"]["spf_columns_doc"])
@@ -145,12 +153,8 @@ class FeatureService:
             self.registry,
         )
         market_config = self.settings["market"]
-        spy = price_frame(
-            self._panel("global", "price_daily", market_config["spy"]).at(cutoff), cutoff.date()
-        )
-        qqq = price_frame(
-            self._panel("global", "price_daily", market_config["qqq"]).at(cutoff), cutoff.date()
-        )
+        spy = self.index_frame("global", str(market_config["spy"]), cutoff)
+        qqq = self.index_frame("global", str(market_config["qqq"]), cutoff)
         market = compute_market(cutoff.date(), spy, qqq, self.settings, self.registry)
         return GlobalComputation(
             values={**macro, **fed, **market},
@@ -201,6 +205,32 @@ class FeatureService:
             )
         return self._panels[identity]
 
+    def index_frame(self, scope: str, key: str, cutoff: datetime) -> pd.DataFrame:
+        """Wide visible price frame plus the total-return index columns.
+
+        The index (``asof.returns``) chains raw close and dividends on one
+        split basis; SPY's visible sessions are the trading calendar, so a
+        day SPY traded but this symbol has no close breaks the chain.
+        """
+        identity = (scope, key.upper(), cutoff)
+        if identity in self._index_frames:
+            return self._index_frames[identity]
+        if self._index_frames and next(iter(self._index_frames))[2] != cutoff:
+            self._index_frames.clear()
+        panel = self._panel(scope, "price_daily", key)
+        calendar = None
+        if not (scope == "global" and key.upper() == "SPY"):
+            calendar = visible_calendar(self._panel("global", "price_daily", "SPY").at(cutoff))
+        index = panel.total_return_index(
+            cutoff,
+            end=cutoff.date(),
+            calendar=calendar,
+            ledger=self.ledger_view(scope, "price_daily", key),
+        )
+        frame = attach_index(price_frame(panel.at(cutoff), cutoff.date()), index)
+        self._index_frames[identity] = frame
+        return frame
+
     def ledger_view(self, scope: str, dataset: str, key: str) -> LedgerView:
         identity = (scope, dataset, key.upper())
         if identity not in self._ledger_views:
@@ -229,9 +259,8 @@ class FeatureService:
         ticker = ticker.upper()
         price_panel = self._panel("ticker", "price_daily", ticker)
         visible_prices = price_panel.at(cutoff)
-        price_data = price_frame(visible_prices, cutoff.date())
-        spy_rows = self._panel("global", "price_daily", "SPY").at(cutoff)
-        spy_data = price_frame(spy_rows, cutoff.date())
+        price_data = self.index_frame("ticker", ticker, cutoff)
+        spy_data = self.index_frame("global", "SPY", cutoff)
         technical = compute_technical(
             ticker,
             cutoff.date(),
@@ -266,10 +295,8 @@ class FeatureService:
             self.settings,
             self.registry,
         )
-        sector_rows = (
-            self._panel("sector", "price_daily", sector_etf).at(cutoff)
-            if sector_etf
-            else pd.DataFrame()
+        sector_data = (
+            self.index_frame("sector", sector_etf, cutoff) if sector_etf else pd.DataFrame()
         )
         relative = compute_technical_rel(
             ticker,
@@ -277,7 +304,7 @@ class FeatureService:
             price_data,
             spy_data,
             sector_etf,
-            price_frame(sector_rows, cutoff.date()),
+            sector_data,
             self.settings,
             self.registry,
         )

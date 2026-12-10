@@ -23,6 +23,16 @@ EMPTY_WINDOW_REASON = "provider returned no articles in window (no news or histo
 TRANSIENT_RETRIES = 3
 
 
+def history_limit_reason(max_history_days: int) -> str:
+    """Ledger reason for windows the free plan cannot serve (no request is made)."""
+    return f"older than provider free history (news_max_history_days={max_history_days})"
+
+
+def beyond_history_limit(window_end: date, today: date, max_history_days: int | None) -> bool:
+    """True when a window ends more than ``max_history_days`` before ``today``."""
+    return max_history_days is not None and (today - window_end).days > max_history_days
+
+
 class FinnhubRequestError(RuntimeError):
     """Finnhub request failed or returned an invalid response."""
 
@@ -326,16 +336,26 @@ def fetch_news(
     *,
     window_days: int = 14,
     retry_missing: bool = False,
+    max_history_days: int | None = None,
+    today: date | None = None,
+    progress: Callable[[str, int], None] | None = None,
 ) -> list[NewsTickerSummary]:
-    """Fetch uncovered ticker news windows, newest first, recording every outcome."""
+    """Fetch uncovered ticker news windows, newest first, recording every outcome.
+
+    Windows ending more than ``max_history_days`` before ``today`` are recorded MISSING
+    without a request (the free plan cannot serve them). ``progress(ticker, articles)``
+    is called once per ticker when its last window is done.
+    """
     if window_days <= 0:
         raise ValueError("window_days must be greater than zero")
     if wanted_start > wanted_end:
         raise ValueError("wanted_start must be on or before wanted_end")
 
     run_id = store.begin_run("fetch news")
+    reference_day = today or date.today()
     summaries = {ticker.upper(): NewsTickerSummary(ticker.upper()) for ticker in tickers}
     pending: deque[tuple[str, date, date]] = deque()
+    too_old: list[tuple[str, date, date]] = []
 
     for ticker in summaries:
         _annotate_prior_history_limited_windows(store, run_id, ticker)
@@ -347,12 +367,46 @@ def fetch_news(
             window_days,
             retry_missing,
         ):
-            pending.append((ticker, missing_start, missing_end))
-        if not any(task[0] == ticker for task in pending):
+            if beyond_history_limit(missing_end, reference_day, max_history_days):
+                too_old.append((ticker, missing_start, missing_end))
+            else:
+                pending.append((ticker, missing_start, missing_end))
+        if not any(task[0] == ticker for task in pending) and not any(
+            task[0] == ticker for task in too_old
+        ):
             summaries[ticker].nothing_to_fetch = True
+
+    for ticker, range_start, range_end in too_old:
+        _record_coverage(
+            store,
+            run_id,
+            ticker,
+            range_start,
+            range_end,
+            "MISSING",
+            history_limit_reason(int(max_history_days or 0)),
+            0,
+        )
+        summaries[ticker].windows_missing += 1
+
+    order = list(summaries)
+    reported = 0
+
+    def report_done() -> None:
+        # Report finished tickers in input order; stop at the first one with work left.
+        nonlocal reported
+        if progress is None:
+            return
+        while reported < len(order):
+            name = order[reported]
+            if any(task[0] == name for task in pending):
+                return
+            progress(name, summaries[name].articles_written)
+            reported += 1
 
     try:
         while pending:
+            report_done()
             ticker, range_start, range_end = pending.popleft()
             summary = summaries[ticker]
             try:
@@ -494,6 +548,7 @@ def fetch_news(
                 )
                 summary.windows_missing += 1
 
+        report_done()
         for summary in summaries.values():
             summary.key_conflicts = len(store.key_conflicts.get(run_id, []))
         store.end_run(run_id)

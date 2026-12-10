@@ -33,11 +33,17 @@ def normalize_headline(text: str) -> str:
 
 
 def relevance_pattern(ticker: str, aliases: list[str] | tuple[str, ...] | None) -> re.Pattern:
-    names = [ticker, *(aliases or [])]
-    alternatives = "|".join(
-        re.escape(name.strip()) for name in sorted(names, key=len, reverse=True) if name.strip()
-    )
-    return re.compile(rf"(?<![A-Za-z0-9])(?:{alternatives})(?![A-Za-z0-9])", re.IGNORECASE)
+    """Ticker: uppercase whole word, optional ``$`` prefix (case-sensitive, so "de" in
+    "Banco de Chile" is not DE). Aliases: whole words, case-insensitive."""
+    symbol = re.escape(ticker.strip().upper())
+    names = [name.strip() for name in (aliases or []) if name.strip()]
+    parts = [rf"\$?{symbol}"]
+    if names:
+        alias_alternatives = "|".join(
+            re.escape(name) for name in sorted(names, key=len, reverse=True)
+        )
+        parts.append(rf"(?i:{alias_alternatives})")
+    return re.compile(rf"(?<![A-Za-z0-9$])(?:{'|'.join(parts)})(?![A-Za-z0-9])")
 
 
 def dedupe_items(items: pd.DataFrame, days: float) -> pd.DataFrame:

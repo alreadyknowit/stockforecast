@@ -19,7 +19,7 @@ from typing import Any
 
 import pandas as pd
 
-from stockforecast.asof import LedgerView
+from stockforecast.asof import LedgerView, TotalReturnIndex
 from stockforecast.calendar_utils import next_weekday, session_close_utc
 from stockforecast.features.types import FeatureSpec, FeatureValue
 
@@ -100,14 +100,10 @@ def parse_filings(rows: pd.DataFrame, config: dict[str, Any]) -> list[Filing]:
     return sorted(filings.values(), key=lambda item: (item.available_time, item.accession))
 
 
-def _closes(frame: pd.DataFrame) -> dict[date, float]:
-    if frame.empty or "adj_close" not in frame:
-        return {}
-    return {
-        pd.Timestamp(day).date(): float(value)
-        for day, value in zip(frame["event_time"], frame["adj_close"])
-        if value is not None and not pd.isna(value)
-    }
+def _index(label: str, frame: pd.DataFrame) -> TotalReturnIndex:
+    if frame.empty or "tr_index" not in frame:
+        return TotalReturnIndex(label, [], [])
+    return TotalReturnIndex.from_frame(label, frame)
 
 
 class EventsCalculator:
@@ -134,8 +130,8 @@ class EventsCalculator:
             if item.available_time <= self.as_of
         ]
         self.ledger = ledger
-        self.stock_closes = _closes(prices)
-        self.spy_closes = _closes(spy)
+        self.stock_index = _index(self.ticker, prices)
+        self.spy_index = _index(str(self.config["benchmark"]), spy)
         self.spy_ledger = spy_ledger
         self.form_8k = str(self.config["form_8k"])
         self.form_4 = str(self.config["form_4"])
@@ -237,7 +233,7 @@ class EventsCalculator:
         )
 
     def earnings_reaction(self) -> FeatureValue:
-        sessions = sorted(self.spy_closes)
+        sessions = list(self.spy_index.days)
         max_age = int(self.config["earnings_reaction_max_age_days"])
         benchmark = str(self.config["benchmark"])
         skipped: list[dict[str, Any]] = []
@@ -308,26 +304,27 @@ class EventsCalculator:
             reason = self.spy_ledger.window_reason(d0, d2)
             if reason:
                 return FeatureValue.missing(reason, **details)
-            prices = {
-                f"{self.ticker}_adj_close_d0": self.stock_closes.get(d0),
-                f"{self.ticker}_adj_close_d2": self.stock_closes.get(d2),
-                f"{benchmark}_adj_close_d0": self.spy_closes.get(d0),
-                f"{benchmark}_adj_close_d2": self.spy_closes.get(d2),
+            levels = {
+                f"{self.ticker}_tr_index_d0": self.stock_index.level(d0),
+                f"{self.ticker}_tr_index_d2": self.stock_index.level(d2),
+                f"{benchmark}_tr_index_d0": self.spy_index.level(d0),
+                f"{benchmark}_tr_index_d2": self.spy_index.level(d2),
             }
-            details["prices"] = prices
-            absent = [name for name, value in prices.items() if value is None]
+            details["tr_index"] = levels
+            absent = [name for name, value in levels.items() if value is None]
             if absent:
                 return FeatureValue.missing(
                     f"price not visible: {', '.join(absent)}", **details
                 )
-            if any(value <= 0 for value in prices.values()):
-                return FeatureValue.missing("adjusted close must be positive", **details)
-            stock = math.log(
-                prices[f"{self.ticker}_adj_close_d2"] / prices[f"{self.ticker}_adj_close_d0"]
-            )
-            market = math.log(
-                prices[f"{benchmark}_adj_close_d2"] / prices[f"{benchmark}_adj_close_d0"]
-            )
+            stock_ratio = self.stock_index.ratio(d0, d2)
+            market_ratio = self.spy_index.ratio(d0, d2)
+            for ratio in (stock_ratio, market_ratio):
+                if ratio.value is None:
+                    return FeatureValue.missing(str(ratio.reason), **details)
+                if ratio.value <= 0:
+                    return FeatureValue.missing("total-return ratio must be positive", **details)
+            stock = math.log(float(stock_ratio.value))
+            market = math.log(float(market_ratio.value))
             details["stock_log_return"] = stock
             details["benchmark_log_return"] = market
             return FeatureValue.ok(stock - market, **details)

@@ -100,6 +100,75 @@ CREATE TABLE IF NOT EXISTS quarterly_flows (
     PRIMARY KEY (ticker, as_of, item, period_end)
 );
 
+-- Derived, rebuildable walk-forward predictions of the module predictors and
+-- baselines (train modules). ticker is NULL for date-level (regime) rows.
+CREATE TABLE IF NOT EXISTS module_predictions (
+    ticker VARCHAR,
+    grid_date DATE NOT NULL,
+    as_of TIMESTAMP NOT NULL,
+    module VARCHAR NOT NULL,
+    target_name VARCHAR NOT NULL,
+    prediction DOUBLE,
+    trained_at_grid_date DATE,
+    train_label_until TIMESTAMP,
+    n_train_rows BIGINT NOT NULL,
+    n_train_dates BIGINT NOT NULL,
+    features_used VARCHAR,
+    features_excluded VARCHAR,
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'SKIPPED')),
+    reason VARCHAR,
+    dataset_build_id VARCHAR NOT NULL
+);
+
+-- Derived, rebuildable combination weights (train combine): one row per fit
+-- date, part (excess / spy) and module. Weights >= 0, sum per fit <= 1;
+-- w_zero = 1 - sum is the weight of the zero ("no change") forecast.
+CREATE TABLE IF NOT EXISTS combine_weights (
+    fit_grid_date DATE NOT NULL,
+    part VARCHAR NOT NULL,
+    module VARCHAR NOT NULL,
+    weight DOUBLE NOT NULL CHECK (weight >= 0),
+    prior_weight DOUBLE NOT NULL,
+    coverage DOUBLE,
+    eligible BOOLEAN NOT NULL,
+    w_zero DOUBLE NOT NULL CHECK (w_zero >= 0),
+    n_rows BIGINT NOT NULL,
+    n_dates BIGINT NOT NULL,
+    train_label_until TIMESTAMP,
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'PRIOR')),
+    reason VARCHAR,
+    dataset_build_id VARCHAR NOT NULL
+);
+
+-- Derived, rebuildable combined forecasts (train combine), one row per
+-- (ticker, grid_date). Hats are NULL on SKIPPED rows.
+CREATE TABLE IF NOT EXISTS combined_predictions (
+    ticker VARCHAR NOT NULL,
+    grid_date DATE NOT NULL,
+    as_of TIMESTAMP NOT NULL,
+    y_excess_hat DOUBLE,
+    y_spy_hat DOUBLE,
+    y_total_hat DOUBLE,
+    price_hat DOUBLE,
+    base_close DOUBLE,
+    contrib_price DOUBLE,
+    contrib_fundamental DOUBLE,
+    contrib_valuation DOUBLE,
+    contrib_events DOUBLE,
+    contrib_news DOUBLE,
+    contrib_baseline_ticker_mean DOUBLE,
+    contrib_regime DOUBLE,
+    contrib_baseline_market_mean DOUBLE,
+    excess_weight_coverage DOUBLE,
+    spy_weight_coverage DOUBLE,
+    weight_coverage DOUBLE,
+    integrity_score DOUBLE,
+    weights_fit_grid_date DATE,
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'PRIOR', 'SKIPPED')),
+    reason VARCHAR,
+    dataset_build_id VARCHAR NOT NULL
+);
+
 -- Derived, rebuildable FinBERT headline scores. Holds no time used for
 -- visibility: features join it to the news_company observation and filter on
 -- that observation's available_time. scored_at is audit information only.
@@ -892,6 +961,116 @@ class Store:
         if prepared:
             self._insert_frame("quarterly_flows", prepared)
         return len(prepared)
+
+    def replace_module_predictions(self, modules: list[str], rows: pd.DataFrame) -> int:
+        """Replace every derived prediction row of the given modules with ``rows``."""
+        if modules:
+            placeholders = ", ".join("?" for _ in modules)
+            self.connection.execute(
+                f"DELETE FROM module_predictions WHERE module IN ({placeholders})", list(modules)
+            )
+        if rows.empty:
+            return 0
+        unknown = set(rows["module"]) - set(modules)
+        if unknown:
+            raise ValueError(f"rows for modules not being replaced: {sorted(unknown)}")
+        bad = rows.loc[~rows["status"].isin(["OK", "SKIPPED"])]
+        if not bad.empty:
+            raise ValueError("module prediction status must be OK or SKIPPED")
+        if (rows["status"].eq("OK") & rows["prediction"].isna()).any():
+            raise ValueError("an OK module prediction must have a value")
+        if (rows["status"].eq("SKIPPED") & rows["reason"].isna()).any():
+            raise ValueError("a SKIPPED module prediction must have a reason")
+        frame = rows.copy()
+        for column in ("as_of", "train_label_until"):
+            values = pd.to_datetime(frame[column], utc=True)
+            frame[column] = values.dt.tz_localize(None)
+        frame["prediction"] = frame["prediction"].astype("float64")
+        columns = [
+            row[0]
+            for row in self.connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'module_predictions' ORDER BY ordinal_position"
+            ).fetchall()
+        ]
+        self.connection.register("_module_rows", frame[columns])
+        try:
+            self.connection.execute("INSERT INTO module_predictions SELECT * FROM _module_rows")
+        finally:
+            self.connection.unregister("_module_rows")
+        return int(len(frame))
+
+    def read_module_predictions(self, module: str | None = None) -> pd.DataFrame:
+        """Read derived module predictions (empty frame if the table does not exist)."""
+        if not self._has_table("module_predictions"):
+            return pd.DataFrame()
+        where, parameters = ("", []) if module is None else (" WHERE module = ?", [module])
+        return self.connection.execute(
+            "SELECT * FROM module_predictions" + where
+            + " ORDER BY module, target_name, grid_date, ticker",
+            parameters,
+        ).fetchdf()
+
+    def replace_combined(self, weights: pd.DataFrame, predictions: pd.DataFrame) -> tuple[int, int]:
+        """Replace every derived combine_weights and combined_predictions row (one transaction)."""
+        if (weights["weight"] < 0).any() or (weights["w_zero"] < 0).any():
+            raise ValueError("combine weights must be >= 0")
+        sums = weights.groupby(["fit_grid_date", "part"])["weight"].sum()
+        if (sums > 1.0 + 1e-9).any():
+            raise ValueError("combine weights of a fit must sum to <= 1")
+        if (predictions["status"].ne("SKIPPED") & predictions["y_total_hat"].isna()).any():
+            raise ValueError("a non-SKIPPED combined prediction must have y_total_hat")
+        if (predictions["status"].eq("SKIPPED") & predictions["reason"].isna()).any():
+            raise ValueError("a SKIPPED combined prediction must have a reason")
+        self.connection.execute("BEGIN TRANSACTION")
+        try:
+            self.connection.execute("DELETE FROM combine_weights")
+            self.connection.execute("DELETE FROM combined_predictions")
+            self._insert_derived("combine_weights", weights, ("train_label_until",))
+            self._insert_derived("combined_predictions", predictions, ("as_of",))
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
+        return int(len(weights)), int(len(predictions))
+
+    def _insert_derived(self, table: str, rows: pd.DataFrame, timestamps: tuple[str, ...]) -> None:
+        if rows.empty:
+            return
+        frame = rows.copy()
+        for column in timestamps:
+            values = pd.to_datetime(frame[column], utc=True)
+            frame[column] = values.dt.tz_localize(None)
+        columns = [
+            row[0]
+            for row in self.connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = ? ORDER BY ordinal_position",
+                [table],
+            ).fetchall()
+        ]
+        name = f"_{table}_rows"
+        self.connection.register(name, frame[columns])
+        try:
+            self.connection.execute(f"INSERT INTO {table} SELECT * FROM {name}")
+        finally:
+            self.connection.unregister(name)
+
+    def read_combine_weights(self) -> pd.DataFrame:
+        """Read derived combine weights (empty frame if the table does not exist)."""
+        if not self._has_table("combine_weights"):
+            return pd.DataFrame()
+        return self.connection.execute(
+            "SELECT * FROM combine_weights ORDER BY fit_grid_date, part, module"
+        ).fetchdf()
+
+    def read_combined_predictions(self) -> pd.DataFrame:
+        """Read derived combined predictions (empty frame if the table does not exist)."""
+        if not self._has_table("combined_predictions"):
+            return pd.DataFrame()
+        return self.connection.execute(
+            "SELECT * FROM combined_predictions ORDER BY grid_date, ticker"
+        ).fetchdf()
 
     def _has_table(self, table: str) -> bool:
         return bool(

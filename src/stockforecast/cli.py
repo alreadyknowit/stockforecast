@@ -71,14 +71,16 @@ from stockforecast.ingest.fred import (
 )
 from stockforecast.ingest.news import (
     FinnhubClient,
+    beyond_history_limit,
     fetch_news,
+    history_limit_reason,
     missing_news_windows,
     month_starts,
     monthly_article_counts,
     news_wanted_range,
     stored_articles,
 )
-from stockforecast.ingest.prices import fetch_prices
+from stockforecast.ingest.prices import YahooPriceClient, fetch_prices
 from stockforecast.ingest.spf import (
     SPF_DATASET,
     SPFClient,
@@ -88,6 +90,7 @@ from stockforecast.ingest.spf import (
     read_workbook_layout,
     write_layout_markdown,
 )
+from stockforecast.progress import ProgressPrinter
 from stockforecast.settings import PROJECT_ROOT, load_settings
 from stockforecast.store import Store
 from stockforecast.train.dataset import (
@@ -99,6 +102,12 @@ from stockforecast.train.dataset import (
     write_dataset,
 )
 from stockforecast.train.model_config import load_model_config
+from stockforecast.universe import (
+    check_universe,
+    checked_file_text,
+    load_universe,
+    sector_totals,
+)
 
 app = typer.Typer(help="Tools for the stockforecast project.", no_args_is_help=True)
 config_app = typer.Typer(help="Inspect project configuration.", no_args_is_help=True)
@@ -123,6 +132,8 @@ app.add_typer(spf_app, name="spf")
 app.add_typer(fed_app, name="fed")
 app.add_typer(news_app, name="news")
 app.add_typer(features_app, name="features")
+universe_app = typer.Typer(help="Check a ticker universe file.", no_args_is_help=True)
+app.add_typer(universe_app, name="universe")
 asof_app = typer.Typer(help="Inspect information visible at a point in time.", no_args_is_help=True)
 app.add_typer(asof_app, name="asof")
 
@@ -292,6 +303,7 @@ def fetch_prices_command(
             ),
             retry_missing=retry_missing,
             symbol_delay_seconds=config.settings.price_symbol_delay_seconds,
+            progress=ProgressPrinter(len(symbols), "rows written", typer.echo),
         )
     _print_fetch_summaries(summaries)
 
@@ -750,6 +762,15 @@ def fetch_news_command(
                     typer.echo(f"ticker/{ticker}: no windows would be requested")
                     continue
                 for window_start, window_end in windows:
+                    if beyond_history_limit(
+                        window_end, date.today(), config.settings.news_max_history_days
+                    ):
+                        typer.echo(
+                            f"ticker/{ticker}: WOULD record MISSING {window_start} to "
+                            f"{window_end}: "
+                            f"{history_limit_reason(config.settings.news_max_history_days)}"
+                        )
+                        continue
                     typer.echo(
                         f"ticker/{ticker}: WOULD GET company-news "
                         f"from={window_start} to={window_end}"
@@ -773,6 +794,8 @@ def fetch_news_command(
             client,
             window_days=window_days,
             retry_missing=retry_missing,
+            max_history_days=config.settings.news_max_history_days,
+            progress=ProgressPrinter(len(selected), "articles written", typer.echo),
         )
     _print_news_summaries(summaries)
 
@@ -930,6 +953,7 @@ def fetch_edgar_command(
             concepts,
             client,
             retry_missing=retry_missing,
+            progress=ProgressPrinter(len(selected), "facts+filings written", typer.echo),
         )
     _print_edgar_summaries(summaries)
 
@@ -2002,6 +2026,7 @@ def features_score_news(
     config = settings["news"]
     size = int(batch_size or config["batch_size"])
     scorer = None
+    progress = ProgressPrinter(len(selected), "items scored", typer.echo)
     with Store(data_dir) as store:
         for item in selected:
             symbol = item.ticker.upper()
@@ -2020,6 +2045,7 @@ def features_score_news(
                 settings,
                 limit=limit,
             )
+            progress(symbol, summary.items_scored)
             typer.echo(f"{symbol}: items scored: {summary.items_scored}")
             typer.echo(f"  seconds taken: {summary.seconds:.1f}")
             typer.echo(f"  model: {summary.model_id} revision {summary.model_revision}")
@@ -2213,18 +2239,18 @@ def dataset_show(
     typer.echo(f"grid_date:            {row['grid_date']} ({row['phase']})")
     typer.echo(f"as_of:                {row['as_of']}")
     typer.echo(f"base_day:             {row['base_day']}")
-    typer.echo(f"base adj_close:       {_format_number(row['base_adj_close'])}")
+    typer.echo(f"base TR index:        {_format_number(row['base_tr_index'])}")
     typer.echo(f"base close (raw):     {_format_number(row['base_close'])}")
     typer.echo(f"target week:          {row['target_week_start']}..{row['target_week_end']}")
     days = row["target_days"] or []
-    values = row["target_adj_close"] or []
+    values = row["target_tr_index"] or []
     if days:
-        typer.echo("target days (adj_close):")
+        typer.echo("target days (total-return index):")
         for day, value in zip(days, values, strict=True):
             typer.echo(f"  {day}  {_format_number(value)}")
     else:
         typer.echo("target days:          none")
-    typer.echo(f"avg adj_close:        {_format_number(row['avg_adj_close'])}")
+    typer.echo(f"avg TR index:         {_format_number(row['avg_tr_index'])}")
     for name in ("y_total", "y_spy", "y_sector", "y_excess", "y_sector_excess"):
         typer.echo(f"{name + ':':<22}{_format_number(row[name])}")
     typer.echo(f"label_available_time: {row['label_available_time']}")
@@ -2294,3 +2320,648 @@ def dataset_leak_check() -> None:
         typer.echo(f"  {line}")
     if violations:
         raise typer.Exit(1)
+
+
+# --------------------------------------------------------------------------- train
+
+train_app = typer.Typer(
+    help="Walk-forward training of module predictors and baselines.", no_args_is_help=True
+)
+app.add_typer(train_app, name="train")
+
+
+def _load_dataset_or_fail(data_dir: Path) -> object:
+    try:
+        return load_latest(data_dir)
+    except DatasetError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+
+
+def _manifest_groups(manifest: dict[str, object]) -> dict[str, str]:
+    return {name: str(info["group"]) for name, info in manifest["features"].items()}
+
+
+def _ts(value: object) -> str:
+    if value is None or (not isinstance(value, str) and pd.isna(value)):
+        return "NA"
+    return f"{pd.Timestamp(value):%Y-%m-%d %H:%M} UTC"
+
+
+def _print_explanation(explanation: object, horizon_weeks: int) -> None:
+    fold = explanation.fold
+    train = fold.train
+    typer.echo(f"Module:              {explanation.module} (target {explanation.target})")
+    typer.echo(f"Requested date:      {explanation.requested_date}")
+    typer.echo(
+        f"Fold retrain date:   {explanation.retrain_date}"
+        + ("" if explanation.is_retrain_date else " (model in use for the requested date)")
+    )
+    typer.echo(f"Schedule:            {explanation.schedule_note}")
+    typer.echo(f"Training cutoff:     label_available_time <= {_ts(train.cutoff)}")
+    typer.echo(f"Training grid dates: {train.first_date}..{train.last_date}")
+    typer.echo(f"train_label_until:   {_ts(train.label_until)}")
+    typer.echo(
+        f"Rows:                {train.n_rows} rows over {train.n_dates} distinct grid dates"
+        + (f" (labels need {horizon_weeks} weeks after grid_date)" if horizon_weeks else "")
+    )
+    if explanation.rows_by_ticker:
+        typer.echo(
+            "Rows by ticker:      "
+            + ", ".join(f"{k}={v}" for k, v in explanation.rows_by_ticker.items())
+        )
+    typer.echo(f"Status:              {fold.status}" + (f" ({fold.reason})" if fold.reason else ""))
+    typer.echo(
+        f"Feature tiers on the training rows ({len(fold.used)} used, "
+        f"{len(fold.excluded)} experimental excluded):"
+    )
+    for name, info in fold.tiers.items():
+        share = info["missing_share"]
+        shown = "NA" if share is None else f"{share:.3f}"
+        mark = "used" if name in fold.used else "EXCLUDED"
+        typer.echo(f"  {name:<44} {info['tier']:<12} missing={shown:<6} {mark}")
+    if explanation.importances:
+        typer.echo(
+            f"Top {len(explanation.importances)} permutation importances on the training rows "
+            "(increase in MSE when shuffled, mean +- std):"
+        )
+        for name, mean, std in explanation.importances:
+            typer.echo(f"  {name:<44} {mean:+.6f} +- {std:.6f}")
+    else:
+        typer.echo("Permutation importances: none (no model trained in this fold)")
+
+
+@train_app.command("modules")
+def train_modules(
+    module: str | None = typer.Option(None, "--module", help="One module group or baseline."),
+    all_modules: bool = typer.Option(False, "--all", help="Every module group and baseline."),
+    explain: str | None = typer.Option(
+        None, "--explain-fold", help="Print one module's fold for --date instead of training."
+    ),
+    explain_date: str | None = typer.Option(None, "--date", help="Grid Friday YYYY-MM-DD."),
+) -> None:
+    """Fill module_predictions with walk-forward predictions, or explain one fold."""
+    from stockforecast.train.walk_forward import (
+        WalkForwardError,
+        available_modules,
+        explain_fold,
+        run_walk_forward,
+    )
+
+    chosen = sum(1 for item in (module, explain) if item) + (1 if all_modules else 0)
+    if chosen != 1:
+        raise typer.BadParameter("give exactly one of --module NAME, --all, --explain-fold NAME")
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    model_config = load_model_config()
+    loaded = _load_dataset_or_fail(data_dir)
+    groups = _manifest_groups(loaded.manifest)
+    build_id = loaded.paths["dataset"].stem
+
+    if explain:
+        if not explain_date:
+            raise typer.BadParameter("--explain-fold needs --date", param_hint="--date")
+        try:
+            day = date.fromisoformat(explain_date)
+        except ValueError as error:
+            raise typer.BadParameter("--date must be YYYY-MM-DD", param_hint="--date") from error
+        try:
+            explanation = explain_fold(loaded.frame, groups, model_config, explain, day)
+        except WalkForwardError as error:
+            typer.echo(f"ERROR: {error}", err=True)
+            raise typer.Exit(1) from error
+        typer.echo(f"Dataset: {loaded.paths['dataset'].name}")
+        _print_explanation(explanation, int(loaded.manifest["horizon_weeks"]))
+        return
+
+    modules = available_modules(model_config) if all_modules else [str(module)]
+    try:
+        result = run_walk_forward(loaded.frame, groups, model_config, modules, build_id)
+    except WalkForwardError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    with Store(data_dir) as store:
+        written = store.replace_module_predictions(modules, result.predictions)
+
+    walk = model_config.walk_forward
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    log_dir = data_dir / "train_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"modules_{stamp}.log"
+    log_lines = [
+        f"dataset {build_id}; retrain every {walk.retrain_every_weeks} grid weeks; "
+        f"min_train_dates {walk.min_train_dates}, min_train_rows {walk.min_train_rows}"
+    ]
+    typer.echo(f"Dataset: {loaded.paths['dataset'].name}")
+    typer.echo(log_lines[0])
+    predictions = result.predictions
+    for (name, target), group in predictions.groupby(["module", "target_name"], sort=False):
+        folds = [f for f in result.folds if f.module == name and f.target == target]
+        counts = group["status"].value_counts().to_dict()
+        typer.echo("")
+        typer.echo(
+            f"[{name} -> {target}] predictions OK={counts.get('OK', 0)} "
+            f"SKIPPED={counts.get('SKIPPED', 0)}; folds trained: "
+            f"{sum(1 for f in folds if f.status == 'OK')}/{len(folds)}"
+        )
+        log_lines.append(f"[{name} -> {target}]")
+        for fold in folds:
+            line = (
+                f"  fold {fold.retrain_date}: rows={fold.train.n_rows} "
+                f"dates={fold.train.n_dates} label_until={_ts(fold.train.label_until)} "
+                + (
+                    ""
+                    if name in BASELINE_NAMES
+                    else f"used={len(fold.used)} excluded={len(fold.excluded)} "
+                )
+                + fold.status
+                + (f" ({fold.reason})" if fold.reason else "")
+            )
+            typer.echo(line)
+            log_lines.append(line)
+            if name not in BASELINE_NAMES:
+                log_lines.append(f"    used: {','.join(fold.used) or '-'}")
+                log_lines.append(f"    excluded (experimental): {','.join(fold.excluded) or '-'}")
+        skipped = group.loc[group["status"] == "SKIPPED", "reason"]
+        for reason, count in Counter(_reason_kind(r) for r in skipped).most_common(3):
+            typer.echo(f"  SKIPPED x{count}: {reason}")
+    log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+    typer.echo("")
+    typer.echo(f"module_predictions rows written: {written} (modules: {', '.join(modules)})")
+    typer.echo(f"Fold log with the excluded (experimental) features per fold: {log_path}")
+
+
+BASELINE_NAMES = ("baseline_zero", "baseline_ticker_mean", "baseline_market_mean")
+
+
+def _reason_kind(reason: str) -> str:
+    """Group SKIPPED reasons that only differ by their date/counts."""
+    if reason.startswith("not enough training data"):
+        return "not enough training data (below min_train_dates / min_train_rows)"
+    if reason.startswith("ticker has"):
+        return "ticker has fewer training labels than walk_forward.min_ticker_labels"
+    return reason
+
+
+@report_app.command("modules")
+def report_modules(
+    phase: str = typer.Option("window", "--phase", help="window (default), warmup or all."),
+) -> None:
+    """Out-of-sample error per module and baseline (label-OK rows of the chosen phase)."""
+    from stockforecast.evaluate.module_report import PHASES, build_module_report, format_table
+
+    if phase not in PHASES:
+        raise typer.BadParameter(f"--phase must be one of {', '.join(PHASES)}")
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    loaded = _load_dataset_or_fail(data_dir)
+    with Store(data_dir, read_only=True) as store:
+        predictions = store.read_module_predictions()
+    if predictions.empty:
+        typer.echo(
+            "No module_predictions stored; run `python -m stockforecast train modules --all`."
+        )
+        raise typer.Exit(1)
+    min_universe = int(load_feature_config()["xs"]["min_universe"])
+    horizon = int(loaded.manifest["horizon_weeks"])
+    report = build_module_report(
+        predictions,
+        loaded.frame,
+        phase,
+        horizon,
+        min_universe,
+        expected_build_id=loaded.paths["dataset"].stem,
+    )
+    for line in report.warnings:
+        typer.echo(line)
+    typer.echo(
+        f"Phase: {phase}; {len(report.phase_dates)} grid dates"
+        + (
+            f" ({report.phase_dates[0]}..{report.phase_dates[-1]})"
+            if report.phase_dates
+            else ""
+        )
+        + "; scored rows: prediction status OK and label_status OK."
+    )
+    typer.echo(
+        f"Non-overlapping dates for IC t-stat and hit rate: every {horizon}th grid date of the "
+        f"phase ({len(report.non_overlap_dates)}: "
+        + ", ".join(str(day) for day in report.non_overlap_dates)
+        + ")"
+    )
+    typer.echo(
+        f"IC = Spearman(prediction, realized) per grid date, averaged; needs >= "
+        f"{min_universe} tickers (xs.min_universe) that date. R2_vs_zero = 1 - SSE/SSE(zero)."
+    )
+    for table in report.tables:
+        typer.echo("")
+        typer.echo(f"== {table.title} ==")
+        typer.echo(format_table(table.rows))
+        for note in dict.fromkeys(table.notes):
+            typer.echo(f"  NA: {note}")
+
+
+# --------------------------------------------------------------------------- combine
+
+
+def _read_derived(data_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    with Store(data_dir, read_only=True) as store:
+        return (
+            store.read_module_predictions(),
+            store.read_combine_weights(),
+            store.read_combined_predictions(),
+        )
+
+
+def _build_warning(frame: pd.DataFrame, build_id: str, rerun: str) -> str | None:
+    builds = sorted({str(value) for value in frame["dataset_build_id"].dropna()})
+    if builds and builds != [build_id]:
+        return f"WARNING: rows come from dataset build(s) {builds}, latest is {build_id}; {rerun}"
+    return None
+
+
+@train_app.command("combine")
+def train_combine() -> None:
+    """Fit the lagged combination weights and fill combine_weights / combined_predictions."""
+    from stockforecast.train.combine import CombineError, run_combine
+
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    model_config = load_model_config()
+    loaded = _load_dataset_or_fail(data_dir)
+    build_id = loaded.paths["dataset"].stem
+    predictions, _, _ = _read_derived(data_dir)
+    if predictions.empty:
+        typer.echo(
+            "No module_predictions stored; run `python -m stockforecast train modules --all`."
+        )
+        raise typer.Exit(1)
+    warning = _build_warning(predictions, build_id, "rerun `train modules --all` first.")
+    if warning:
+        typer.echo(warning)
+    try:
+        result = run_combine(loaded.frame, predictions, model_config, build_id)
+    except CombineError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    with Store(data_dir) as store:
+        n_weights, n_rows = store.replace_combined(result.weights, result.predictions)
+
+    cfg = model_config.combine
+    schedule = result.schedule
+    typer.echo(f"Dataset: {loaded.paths['dataset'].name}")
+    typer.echo(
+        f"Weights: >= 0, sum <= 1 per part, w_zero = 1 - sum; objective MSE + lambda "
+        f"{cfg.penalty:g} x ||w - w_prior||^2 (prior_total {cfg.prior_total:g}); "
+        f"min_module_coverage {cfg.min_module_coverage:g}, min_weight_dates "
+        f"{cfg.min_weight_dates}, refit every {cfg.retrain_every_weeks} grid weeks."
+    )
+    typer.echo(
+        f"Fits: {len(schedule)} dates ({schedule[0]}..{schedule[-1]}); lag rule: a fit at T "
+        "uses labels with label_available_time <= grid_as_of(T) only."
+    )
+    weights = result.weights
+    sums = weights.groupby(["fit_grid_date", "part"])["weight"].sum()
+    typer.echo(
+        f"Constraint check over {len(sums)} fits: min weight {weights['weight'].min():.6f}, "
+        f"max sum of weights {sums.max():.6f}"
+    )
+    for part in ("excess", "spy"):
+        fits = [fit for fit in result.fits if fit.part == part]
+        counts = Counter(fit.status for fit in fits)
+        first_ok = next((fit.fit_date for fit in fits if fit.status == "OK"), None)
+        typer.echo(
+            f"  {part}: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+            + f"; first OK fit: {first_ok or 'none'}"
+        )
+        last = fits[-1]
+        shown = ", ".join(
+            f"{module} {last.weights[module]:.3f}" + ("" if last.eligible[module] else " (-)")
+            for module in last.modules
+        )
+        typer.echo(
+            f"    latest fit {last.fit_date} [{last.status}] {last.n_rows} rows / "
+            f"{last.n_dates} label dates: {shown}; w_zero {last.w_zero:.3f}"
+        )
+    status_counts = result.predictions["status"].value_counts().sort_index()
+    typer.echo(
+        "combined_predictions rows: "
+        + ", ".join(f"{k}={int(v)}" for k, v in status_counts.items())
+        + " ('(-)' = module not eligible in that fit)"
+    )
+    skipped = result.predictions.loc[result.predictions["status"] == "SKIPPED", "reason"]
+    for reason, count in Counter(skipped).most_common(3):
+        typer.echo(f"  SKIPPED x{count}: {reason}")
+    latest = result.predictions.loc[
+        result.predictions["grid_date"] == result.predictions["grid_date"].max()
+    ]
+    typer.echo(f"Latest grid date {latest['grid_date'].iloc[0]}:")
+    for row in latest.itertuples(index=False):
+        if row.status == "SKIPPED":
+            typer.echo(f"  {row.ticker:<5} SKIPPED ({row.reason})")
+            continue
+        price = "NA" if pd.isna(row.price_hat) else f"{row.price_hat:.2f}"
+        base = "NA" if pd.isna(row.base_close) else f"{row.base_close:.2f}"
+        typer.echo(
+            f"  {row.ticker:<5} y_total_hat {row.y_total_hat:+.4f} (spy {row.y_spy_hat:+.4f}, "
+            f"excess {row.y_excess_hat:+.4f}) base_close {base} price_hat {price} "
+            f"coverage {row.weight_coverage:.2f} integrity {row.integrity_score:.2f} [{row.status}]"
+        )
+    typer.echo(f"combine_weights rows written: {n_weights}; combined_predictions rows: {n_rows}")
+
+
+@report_app.command("combined")
+def report_combined(
+    phase: str = typer.Option("window", "--phase", help="window (default), warmup or all."),
+) -> None:
+    """Combined forecast next to every module and baseline, plus the weight history."""
+    from stockforecast.evaluate.combined_report import (
+        build_combined_report,
+        render_combined_report,
+    )
+    from stockforecast.evaluate.module_report import PHASES
+
+    if phase not in PHASES:
+        raise typer.BadParameter(f"--phase must be one of {', '.join(PHASES)}")
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    loaded = _load_dataset_or_fail(data_dir)
+    model_config = load_model_config()
+    predictions, weights, combined = _read_derived(data_dir)
+    if combined.empty or weights.empty:
+        typer.echo("No combined predictions stored; run `python -m stockforecast train combine`.")
+        raise typer.Exit(1)
+    build_id = loaded.paths["dataset"].stem
+    warning = _build_warning(combined, build_id, "rerun `train combine`.")
+    if warning:
+        typer.echo(warning)
+    report = build_combined_report(
+        predictions,
+        combined,
+        weights,
+        loaded.frame,
+        phase,
+        int(loaded.manifest["horizon_weeks"]),
+        int(load_feature_config()["xs"]["min_universe"]),
+        model_config.walk_forward.stock_target,
+        model_config.walk_forward.regime_target,
+        expected_build_id=build_id,
+    )
+    for line in render_combined_report(report, phase):
+        typer.echo(line)
+
+
+# --------------------------------------------------------------------------- final model
+
+
+@train_app.command("final")
+def train_final_command() -> None:
+    """Train every predictor on all labeled rows and save a dated model folder."""
+    from stockforecast.evaluate.combined_report import (
+        build_combined_report,
+        render_combined_report,
+        residual_quantiles,
+    )
+    from stockforecast.models.registry import (
+        MODELS_DIR,
+        git_state,
+        load_model,
+        model_id,
+        render_card,
+        save_model,
+        versions,
+        weights_payload,
+    )
+    from stockforecast.settings import DEFAULT_CONFIG_DIR
+    from stockforecast.train.combine import PART_EXCESS, CombineError, latest_fits
+    from stockforecast.train.dataset import config_hashes
+    from stockforecast.train.final import (
+        FinalModel,
+        features_payload,
+        train_final,
+        training_payload,
+    )
+
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    model_config = load_model_config()
+    loaded = _load_dataset_or_fail(data_dir)
+    build_id = loaded.paths["dataset"].stem
+    groups = _manifest_groups(loaded.manifest)
+    with Store(data_dir, read_only=True) as store:
+        cutoff = latest_available_time(store, "global", "price_daily", "SPY", "close")
+    if cutoff is None:
+        typer.echo("ERROR: no stored SPY prices; run `python -m stockforecast fetch prices`.")
+        raise typer.Exit(1)
+    predictions, weights, combined = _read_derived(data_dir)
+    try:
+        fits = latest_fits(weights)
+    except CombineError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    warning = _build_warning(weights, build_id, "rerun `train combine`.")
+    if warning:
+        typer.echo(warning)
+
+    predictors = train_final(loaded.frame, groups, model_config, cutoff)
+    model = FinalModel(predictors=predictors, fits=fits)
+    report = build_combined_report(
+        predictions,
+        combined,
+        weights,
+        loaded.frame,
+        "window",
+        int(loaded.manifest["horizon_weeks"]),
+        int(load_feature_config()["xs"]["min_universe"]),
+        model_config.walk_forward.stock_target,
+        model_config.walk_forward.regime_target,
+        expected_build_id=build_id,
+    )
+    report_lines = render_combined_report(report, "window")
+    residuals = residual_quantiles(combined, loaded.frame, "window")
+    created_at = datetime.now(timezone.utc).replace(microsecond=0)
+    frame = loaded.frame
+    info = {
+        "created_at": created_at.isoformat(),
+        "dataset_build_id": build_id,
+        "dataset_built_at": loaded.manifest.get("built_at"),
+        "dataset_price_as_of": loaded.manifest.get("price_as_of"),
+        "config_hashes": config_hashes(DEFAULT_CONFIG_DIR),
+        "dataset_config_hashes": loaded.manifest.get("config_hashes"),
+        "git": git_state(),
+        "versions": versions(),
+        "label_until": cutoff.isoformat(),
+        "training_rule": "label_status OK and label_available_time <= label_until",
+        "rows": {
+            "dataset": int(len(frame)),
+            "label_ok": int((frame["label_status"] == "OK").sum()),
+        },
+        "training": training_payload(predictors),
+        "weights": {
+            "fit_grid_date": fits[PART_EXCESS].fit_date.isoformat(),
+            "status": {part: fit.status for part, fit in fits.items()},
+            "source": "latest fit in combine_weights",
+        },
+    }
+    features = features_payload(predictors)
+    name = model_id(created_at)
+    card = render_card(name, info, weights_payload(fits), features, residuals, report_lines)
+    path = save_model(MODELS_DIR, created_at, model, features, info, residuals, card)
+
+    last_rows = frame.loc[frame["grid_date"] >= fits[PART_EXCESS].fit_date]
+    before = model.predict(last_rows, build_id)
+    after = load_model(path).predict(last_rows, build_id)
+    pd.testing.assert_frame_equal(before, after, check_exact=True)
+
+    typer.echo(f"Dataset: {loaded.paths['dataset'].name}")
+    typer.echo(f"Training cutoff (latest stored SPY price time): {_ts(cutoff)}")
+    for module, item in info["training"].items():
+        p = predictors[module]
+        detail = (
+            f"used={len(p.features_used)} excluded={len(p.features_excluded)}"
+            if module in model_config.module_groups
+            else ""
+        )
+        typer.echo(
+            f"  {module:<22} -> {item['target']:<8} {item['status']:<7} rows={item['rows']:<4} "
+            f"dates={item['grid_dates']:<4} {item['first_grid_date']}..{item['last_grid_date']} "
+            f"{detail}" + (f" ({p.reason})" if p.reason else "")
+        )
+    for part, fit in fits.items():
+        typer.echo(
+            f"  weights {part}: fit {fit.fit_date} [{fit.status}] "
+            + ", ".join(f"{m} {w:.3f}" for m, w in fit.weights.items())
+            + f"; w_zero {fit.w_zero:.3f}"
+        )
+    typer.echo(
+        f"Residuals (window, n={residuals['count']}): "
+        + ", ".join(
+            f"q{q}={'NA' if v is None else f'{v:+.4f}'}" for q, v in residuals["quantiles"].items()
+        )
+    )
+    typer.echo(
+        f"Reload check: {len(after)} rows of the last fold (grid_date >= "
+        f"{fits[PART_EXCESS].fit_date}) re-predicted from disk, identical."
+    )
+    typer.echo(f"Saved {path}")
+    typer.echo("  " + ", ".join(sorted(item.name for item in path.iterdir())))
+    stems = sorted(item.stem for item in (path / "predictors").iterdir())
+    typer.echo(f"  predictors: {', '.join(stems)}")
+    typer.echo(f"models/latest.json -> {path.name}")
+
+
+models_app = typer.Typer(help="List and show saved final models.", no_args_is_help=True)
+app.add_typer(models_app, name="models")
+
+
+@models_app.command("list")
+def models_list() -> None:
+    """Print every saved model folder (newest last; * marks models/latest.json)."""
+    from stockforecast.models.registry import MODELS_DIR, list_models
+
+    rows = list_models(MODELS_DIR)
+    if not rows:
+        typer.echo(f"No model folders under {MODELS_DIR}; run `train final` first.")
+        return
+    typer.echo(f"Models under {MODELS_DIR}:")
+    for row in rows:
+        files = row["missing_files"]
+        missing = f" MISSING FILES: {', '.join(files)}" if files else ""
+        typer.echo(
+            f"{'*' if row['latest'] else ' '} {row['model_id']}  created {row['created_at']}  "
+            f"dataset {row['dataset_build_id']}  label_until {row['label_until']}  weights fit "
+            f"{row['weights_fit_grid_date']} {row['weights_status']}{missing}"
+        )
+
+
+@models_app.command("show")
+def models_show(
+    identifier: str = typer.Argument(..., metavar="ID", help="Model folder name or 'latest'."),
+) -> None:
+    """Print a model's folder and its model card."""
+    from stockforecast.models.registry import MODELS_DIR, ModelRegistryError, resolve
+
+    try:
+        path = resolve(MODELS_DIR, identifier)
+    except ModelRegistryError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"Folder: {path}")
+    typer.echo("Files: " + ", ".join(sorted(item.name for item in path.iterdir())))
+    typer.echo("")
+    typer.echo((path / "model_card.md").read_text(encoding="utf-8"))
+
+
+@universe_app.command("check")
+def universe_check(
+    tickers_file: Path = typer.Option(
+        PROJECT_ROOT / "configs" / "tickers.yaml", "--tickers-file", help="Tickers YAML to check."
+    ),
+    write: Path = typer.Option(
+        PROJECT_ROOT / "configs" / "tickers_checked.yaml",
+        "--write",
+        help="Where to write the PASS/WARN copy.",
+    ),
+) -> None:
+    """Check every ticker (SEC filer type, share classes, price history, sector); no store
+    writes. Writes a copy with PASS/WARN entries only; exit code 1 if any FAIL."""
+    config = load_settings()
+    email = _require_edgar_email(config)
+    entries = load_universe(tickers_file)
+    today = date.today()
+    grid = weekly_grid(today, config.settings.warmup_weeks, config.settings.window_weeks)
+    first_grid_date = grid[0].date if grid else last_complete_friday(today)
+    min_sector_size = int(load_feature_config()["xs"]["min_sector_size"])
+    typer.echo(
+        f"Checking {len(entries)} tickers from {tickers_file} (first grid week "
+        f"{first_grid_date}, stale after {7} days, xs.min_sector_size={min_sector_size})"
+    )
+    results = check_universe(
+        entries,
+        edgar_client=EdgarClient(
+            email, max_requests_per_second=config.settings.edgar_max_requests_per_second
+        ),
+        price_client=YahooPriceClient(),
+        data_dir=Path(config.settings.data_dir),
+        today=today,
+        first_grid_date=first_grid_date,
+        price_buffer_days=config.settings.price_buffer_days,
+        min_sector_size=min_sector_size,
+        progress=ProgressPrinter(len(entries), "fail reasons", typer.echo),
+        symbol_delay_seconds=config.settings.price_symbol_delay_seconds,
+    )
+    typer.echo("")
+    width = max([len(check.ticker) for check in results] + [6])
+    sector_width = max([len(check.sector) for check in results] + [6])
+    typer.echo(f"{'ticker':<{width}}  {'sector':<{sector_width}}  status  reason")
+    for check in results:
+        typer.echo(
+            f"{check.ticker:<{width}}  {check.sector:<{sector_width}}  "
+            f"{check.status:<6}  {check.reason}"
+        )
+    typer.echo("")
+    typer.echo("Per sector:")
+    typer.echo(f"{'sector':<{sector_width}}  PASS  WARN  FAIL")
+    for row in sector_totals(results):
+        flag = ""
+        if row["PASS"] + row["WARN"] < min_sector_size:
+            flag = f"  <- fewer than {min_sector_size} passing"
+        typer.echo(
+            f"{row['sector']:<{sector_width}}  {row['PASS']:>4}  {row['WARN']:>4}  "
+            f"{row['FAIL']:>4}{flag}"
+        )
+    status_counts = Counter(check.status for check in results)
+    typer.echo(
+        "Per status: "
+        + ", ".join(f"{name}={status_counts.get(name, 0)}" for name in ("PASS", "WARN", "FAIL"))
+        + f" (total {len(results)})"
+    )
+    text = checked_file_text(
+        tickers_file.read_text(encoding="utf-8"), results, today, tickers_file.name
+    )
+    write.parent.mkdir(parents=True, exist_ok=True)
+    write.write_text(text, encoding="utf-8")
+    kept = len(results) - status_counts.get("FAIL", 0)
+    typer.echo(f"Wrote {write} ({kept} tickers kept).")
+    if status_counts.get("FAIL", 0):
+        raise typer.Exit(code=1)

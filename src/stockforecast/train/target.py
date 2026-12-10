@@ -4,11 +4,15 @@ For grid Friday t and horizon h:
   base_day      = latest SPY trading date on or before t
   target week   = Monday..Friday week ending on Friday t + h weeks
   target_days   = SPY trading days in that week
-  avg           = mean adj_close over target_days (every day required)
-  y             = ln(avg / adj_close on base_day)
+  I             = total-return index (``asof.returns``): raw close and cash
+                  dividends on one split basis, chained daily
+  avg           = mean I over target_days (every day required)
+  y             = ln(avg / I on base_day)
 
-adj_close is only used as a ratio of dates that come from the same fetch, so a
-later provider rescaling (dividends, splits) cancels. The target is therefore a
+The index is built only from close, dividend and split_ratio rows, so it does
+not depend on the fetch that stored each row: rows from different fetches
+chain together. A missing trading day between base and target breaks the
+chain and the label is MISSING with the gap named. The target is a
 total-return target.
 """
 
@@ -20,7 +24,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 
-from stockforecast.asof import LedgerView
+from stockforecast.asof import AsOfPanel, LedgerView, TotalReturnIndex, build_total_return_index
 from stockforecast.calendar_utils import grid_as_of, grid_trading_date
 
 OK = "OK"
@@ -31,35 +35,53 @@ TARGET_COLUMNS = ("y_total", "y_spy", "y_sector", "y_excess", "y_sector_excess")
 
 @dataclass
 class PriceSeries:
-    """One symbol's visible daily prices, keyed by trading date."""
+    """One symbol's visible total-return index and raw closes, keyed by trading date."""
 
     symbol: str
-    adj_close: dict[date, float] = field(default_factory=dict)
+    index: TotalReturnIndex
     close: dict[date, float] = field(default_factory=dict)
-    fetched_at: dict[date, datetime] = field(default_factory=dict)
 
     @classmethod
-    def from_rows(cls, symbol: str, rows: pd.DataFrame) -> PriceSeries:
+    def from_rows(
+        cls,
+        symbol: str,
+        rows: pd.DataFrame,
+        split_rows: pd.DataFrame | None = None,
+        calendar: list[date] | None = None,
+        ledger: LedgerView | None = None,
+    ) -> PriceSeries:
         """Build from as-of visible price_daily rows (``AsOfPanel.at`` output)."""
-        series = cls(symbol.upper())
-        if rows.empty:
-            return series
-        for row in rows.itertuples(index=False):
-            if row.field not in {"adj_close", "close"}:
-                continue
-            value = row.value_num
-            if value is None or pd.isna(value):
-                continue
-            day = pd.Timestamp(row.event_time).date()
-            if row.field == "adj_close":
-                series.adj_close[day] = float(value)
-                series.fetched_at[day] = pd.Timestamp(row.fetched_at).to_pydatetime()
-            else:
-                series.close[day] = float(value)
-        return series
+        closes: dict[date, float] = {}
+        if not rows.empty:
+            for row in rows.loc[rows["field"].eq("close")].itertuples(index=False):
+                if row.value_num is not None and not pd.isna(row.value_num):
+                    closes[pd.Timestamp(row.event_time).date()] = float(row.value_num)
+        if closes:
+            start, end = min(closes), max(closes)
+            index = build_total_return_index(
+                symbol, rows, start, end, split_rows=split_rows, calendar=calendar, ledger=ledger
+            )
+        else:
+            index = TotalReturnIndex(symbol.upper(), [], [])
+        return cls(symbol.upper(), index, closes)
+
+    @classmethod
+    def from_panel(
+        cls,
+        panel: AsOfPanel,
+        as_of: datetime,
+        calendar: list[date] | None = None,
+        ledger: LedgerView | None = None,
+    ) -> PriceSeries:
+        """Build from an ``AsOfPanel`` at ``as_of`` (split rescaling rows included)."""
+        rows = panel.at(as_of)
+        cutoff = pd.Timestamp(as_of).tz_convert("UTC").date()
+        return cls.from_rows(
+            panel.key, rows, panel.split_rescaling_rows(cutoff), calendar, ledger
+        )
 
     def trading_days(self) -> list[date]:
-        return sorted(set(self.close) | set(self.adj_close))
+        return sorted(self.close)
 
 
 @dataclass
@@ -75,29 +97,23 @@ def week_bounds(friday: date) -> tuple[date, date]:
 
 
 def log_ratio(series: PriceSeries, base_day: date, target_days: list[date]) -> Ratio:
-    """ln(mean adj_close over target_days / adj_close on base_day), all days required."""
-    if not series.adj_close:
-        return Ratio(None, f"no stored adj_close for {series.symbol}")
-    if base_day not in series.adj_close:
-        return Ratio(None, f"{series.symbol} adj_close missing on base day {base_day}")
-    missing = [day for day in target_days if day not in series.adj_close]
+    """ln(mean I over target_days / I on base_day), all days required, no gap between."""
+    index = series.index
+    if not len(index):
+        return Ratio(None, f"no stored close for {series.symbol}")
+    if index.level(base_day) is None:
+        return Ratio(None, f"{series.symbol} close missing on base day {base_day}")
+    missing = [day for day in target_days if index.level(day) is None]
     if missing:
         days = ", ".join(str(day) for day in missing)
-        return Ratio(None, f"{series.symbol} adj_close missing on target day(s) {days}")
-    used = [base_day, *target_days]
-    fetches = {series.fetched_at[day] for day in used}
-    if len(fetches) > 1:
-        return Ratio(
-            None,
-            f"{series.symbol} adj_close for base and target days comes from "
-            f"{len(fetches)} different fetches; the ratio basis is not guaranteed",
-        )
-    values = [series.adj_close[day] for day in target_days]
-    base = series.adj_close[base_day]
-    if base <= 0 or any(value <= 0 for value in values):
-        return Ratio(None, f"{series.symbol} adj_close must be positive")
-    average = sum(values) / len(values)
-    return Ratio(math.log(average / base), None, average=average, base=base)
+        return Ratio(None, f"{series.symbol} close missing on target day(s) {days}")
+    ratio = index.mean_ratio(base_day, target_days)
+    if ratio.value is None:
+        return Ratio(None, ratio.reason)
+    if ratio.value <= 0:
+        return Ratio(None, f"{series.symbol} total-return ratio must be positive")
+    base = index.level(base_day)
+    return Ratio(math.log(ratio.value), None, average=ratio.value * base, base=base)
 
 
 def compute_target(
@@ -119,12 +135,12 @@ def compute_target(
         "as_of": as_of,
         "base_day": None,
         "base_close": None,
-        "base_adj_close": None,
+        "base_tr_index": None,
         "target_week_start": week_start,
         "target_week_end": week_end,
         "target_days": None,
-        "target_adj_close": None,
-        "avg_adj_close": None,
+        "target_tr_index": None,
+        "avg_tr_index": None,
         **{name: None for name in TARGET_COLUMNS},
         "label_available_time": label_time,
         "label_status": MISSING,
@@ -139,7 +155,7 @@ def compute_target(
     if base_day is not None:
         row["base_day"] = base_day
         row["base_close"] = stock.close.get(base_day)
-        row["base_adj_close"] = stock.adj_close.get(base_day)
+        row["base_tr_index"] = stock.index.level(base_day)
 
     if label_time > latest_price_time:
         reason = (
@@ -168,7 +184,7 @@ def compute_target(
     if not target_days:
         return fail(f"target week {week_start}..{week_end} has no SPY trading days")
     row["target_days"] = target_days
-    row["target_adj_close"] = [stock.adj_close.get(day) for day in target_days]
+    row["target_tr_index"] = [stock.index.level(day) for day in target_days]
 
     total = log_ratio(stock, base_day, target_days)
     if total.value is None:
@@ -177,7 +193,7 @@ def compute_target(
     if market.value is None:
         return fail(str(market.reason))
     row.update(
-        avg_adj_close=total.average,
+        avg_tr_index=total.average,
         y_total=total.value,
         y_spy=market.value,
         y_excess=total.value - market.value,

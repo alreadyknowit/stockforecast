@@ -190,8 +190,12 @@ def fetch_prices(
     yahoo_client: Any | None = None,
     tiingo_client: Any | None = None,
     sleep: Callable[[float], None] = time.sleep,
+    progress: Callable[[str, int], None] | None = None,
 ) -> list[SymbolFetchSummary]:
-    """Fetch uncovered daily ranges and record observations plus coverage."""
+    """Fetch uncovered daily ranges and record observations plus coverage.
+
+    ``progress(symbol, rows_written)`` is called once per symbol when it is done.
+    """
     if start > end:
         raise ValueError("start must be on or before end")
     yahoo = yahoo_client or YahooPriceClient()
@@ -214,6 +218,8 @@ def fetch_prices(
             )
             if not missing_ranges:
                 summary.nothing_to_fetch = True
+                if progress is not None:
+                    progress(symbol, 0)
                 continue
             for range_start, range_end in missing_ranges:
                 summary.ranges_fetched.append(f"{range_start} through {range_end}")
@@ -345,6 +351,8 @@ def fetch_prices(
                         store, scope, symbol, source, segment_start, range_end,
                         "OK", None, len(segment_rows), run_id
                     )
+            if progress is not None:
+                progress(symbol, summary.rows_written)
             if symbol_delay_seconds and symbol_index < len(symbols) - 1:
                 sleep(symbol_delay_seconds)
     finally:

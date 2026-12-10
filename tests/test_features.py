@@ -98,7 +98,8 @@ def _price_rows(
 
 
 def _frame(days: list[date], adj: list[float], **extra: list[float]) -> pd.DataFrame:
-    data = {"event_time": days, "adj_close": adj, "close": extra.pop("close", adj)}
+    # tr_index stands for the total-return index levels the service attaches.
+    data = {"event_time": days, "tr_index": adj, "close": extra.pop("close", adj)}
     data.update(extra)
     return pd.DataFrame(data)
 
@@ -196,13 +197,13 @@ def test_short_history_is_missing_with_precise_reason() -> None:
     assert result["ret_52w"].value is None
 
 
-def test_later_dividend_rescaling_adj_close_leaves_every_technical_feature_unchanged() -> None:
+def test_rescaled_index_levels_leave_every_technical_feature_unchanged() -> None:
     days = _trading_days(date(2023, 1, 2), 300)
     adj = [100.0 + 10 * math.sin(index / 9) + index * 0.1 for index in range(300)]
     spy = _frame(days, [300.0 + 5 * math.cos(index / 7) for index in range(300)])
     close = [value * 1.03 for value in adj]
     before = _technical(_frame(days, adj, close=close), spy)
-    # A dividend paid after the cutoff rescales every earlier adj_close level.
+    # The index level has no meaning: rescaling every level changes no feature.
     rescaled = [value * 0.97 for value in adj]
     after = _technical(_frame(days, rescaled, close=close), spy)
     for name, spec in REGISTRY.items():

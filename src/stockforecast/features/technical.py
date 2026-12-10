@@ -9,6 +9,7 @@ from typing import Any
 
 import pandas as pd
 
+from stockforecast.asof import TotalReturnIndex
 from stockforecast.features.types import FeatureSpec, FeatureValue
 
 
@@ -37,24 +38,28 @@ def _std(values: list[float]) -> float:
     return statistics.stdev(values) if len(values) > 1 else 0.0
 
 
-def _daily_returns(frame: pd.DataFrame) -> tuple[list[date], list[float]]:
-    if "adj_close" not in frame or len(frame) < 2:
-        return [], []
-    dates = [pd.Timestamp(value).date() for value in frame["event_time"]]
-    closes = [float(value) if pd.notna(value) else math.nan for value in frame["adj_close"]]
-    result_dates: list[date] = []
-    result: list[float] = []
-    for index in range(1, len(closes)):
-        left, right = closes[index - 1], closes[index]
-        if left > 0 and right > 0 and math.isfinite(left) and math.isfinite(right):
-            result_dates.append(dates[index])
-            result.append(math.log(right / left))
-    return result_dates, result
+def _daily_returns(
+    index: TotalReturnIndex, as_of: date
+) -> list[tuple[date, float | None, str | None]]:
+    return index.log_returns(as_of)
 
 
 def _target_index(dates: list[date], target: date) -> int | None:
     candidates = [index for index, value in enumerate(dates) if value <= target]
     return candidates[-1] if candidates else None
+
+
+def _return_window(
+    returns: list[tuple[date, float | None, str | None]], count: int
+) -> tuple[list[float], str | None]:
+    """The last ``count`` daily log returns, or a reason (too few, or a gap inside)."""
+    window = returns[-count:]
+    if len(window) < count:
+        return [], f"need {count} daily returns, have {len(window)}"
+    broken = [reason for _, value, reason in window if value is None]
+    if broken:
+        return [], str(broken[-1])
+    return [float(value) for _, value, _ in window if value is not None], None
 
 
 def compute_technical(
@@ -65,10 +70,15 @@ def compute_technical(
     settings: dict[str, Any],
     registry: dict[str, FeatureSpec],
 ) -> dict[str, FeatureValue]:
-    """Compute every registered technical feature without imputing inputs."""
+    """Compute every registered technical feature without imputing inputs.
+
+    Every return-like feature reads the total-return index columns
+    (``tr_index``/``tr_segment``/``tr_gap``, see ``asof.returns``) as ratios
+    only; the provider's adj_close is not read.
+    """
     config = settings["technical"]
     result: dict[str, FeatureValue] = {}
-    if prices.empty or "adj_close" not in prices:
+    if prices.empty or "tr_index" not in prices:
         for name, spec in registry.items():
             if spec.module == "technical":
                 result[name] = FeatureValue.missing("no visible price history")
@@ -77,39 +87,40 @@ def compute_technical(
     prices = prices.loc[
         pd.to_datetime(prices["event_time"]).dt.date <= as_of
     ].reset_index(drop=True)
-    dates = [pd.Timestamp(value).date() for value in prices["event_time"]]
-    closes = [float(value) if pd.notna(value) else math.nan for value in prices["adj_close"]]
-    last_close = closes[-1] if closes else math.nan
+    index = TotalReturnIndex.from_frame(ticker, prices)
+    dates = list(index.days)
+    closes = [index.level(day) for day in dates]
+    count = len(dates)
     last_date = dates[-1] if dates else as_of
     calendar_week_days = int(settings["calendar_days_per_week"])
     return_weeks = config["return_weeks"]
 
     for name, weeks in return_weeks.items():
         spec = registry[name]
-        if len(prices) < spec.min_history:
-            result[name] = _missing_history(name, spec.min_history, len(prices), "trading days")
+        if count < spec.min_history:
+            result[name] = _missing_history(name, spec.min_history, count, "trading days")
             continue
         target_date = last_date - timedelta(days=int(weeks) * calendar_week_days)
-        index = _target_index(dates, target_date)
-        if index is None:
+        start = index.on_or_before(target_date)
+        if start is None:
             result[name] = FeatureValue.missing(f"no visible price on or before {target_date}")
-        elif not (closes[index] > 0 and last_close > 0):
-            result[name] = FeatureValue.missing("adjusted close must be positive at both dates")
+            continue
+        ratio = index.ratio(start, last_date)
+        if ratio.value is None:
+            result[name] = FeatureValue.missing(str(ratio.reason))
         else:
-            value = last_close / closes[index] - 1.0
             result[name] = FeatureValue.ok(
-                value,
-                start_date=dates[index],
+                ratio.value - 1.0,
+                start_date=start,
                 end_date=last_date,
-                start_adj_close=closes[index],
-                end_adj_close=last_close,
+                total_return_ratio=ratio.value,
             )
 
     mom_name = "mom_12_1"
     mom_spec = registry[mom_name]
-    if len(prices) < mom_spec.min_history:
+    if count < mom_spec.min_history:
         result[mom_name] = _missing_history(
-            mom_name, mom_spec.min_history, len(prices), "trading days"
+            mom_name, mom_spec.min_history, count, "trading days"
         )
     else:
         start_target = last_date - timedelta(
@@ -118,45 +129,44 @@ def compute_technical(
         end_target = last_date - timedelta(
             days=int(config["momentum_skip_weeks"]) * calendar_week_days
         )
-        start_index = _target_index(dates, start_target)
-        end_index = _target_index(dates, end_target)
-        if start_index is None or end_index is None:
+        start_day = index.on_or_before(start_target)
+        end_day = index.on_or_before(end_target)
+        if start_day is None or end_day is None:
             result[mom_name] = FeatureValue.missing(
                 "visible history does not reach both momentum endpoints"
             )
-        elif closes[start_index] <= 0 or closes[end_index] <= 0:
-            result[mom_name] = FeatureValue.missing("adjusted close must be positive at both dates")
         else:
-            result[mom_name] = FeatureValue.ok(
-                closes[end_index] / closes[start_index] - 1.0,
-                start_date=dates[start_index],
-                end_date=dates[end_index],
-                start_adj_close=closes[start_index],
-                end_adj_close=closes[end_index],
-            )
+            ratio = index.ratio(start_day, end_day)
+            if ratio.value is None:
+                result[mom_name] = FeatureValue.missing(str(ratio.reason))
+            else:
+                result[mom_name] = FeatureValue.ok(
+                    ratio.value - 1.0,
+                    start_date=start_day,
+                    end_date=end_day,
+                    total_return_ratio=ratio.value,
+                )
 
-    return_dates, daily_returns = _daily_returns(prices)
+    daily = _daily_returns(index, as_of)
     annualizer = math.sqrt(int(settings["trading_days_per_year"]))
     for name, window in config["volatility_days"].items():
-        minimum = int(window)
-        if len(daily_returns) < minimum:
-            result[name] = _missing_history(name, minimum, len(daily_returns), "daily returns")
+        values, reason = _return_window(daily, int(window))
+        if reason:
+            result[name] = FeatureValue.missing(reason)
         else:
-            values = daily_returns[-minimum:]
             result[name] = FeatureValue.ok(
                 _std(values) * annualizer,
                 observations=len(values),
                 daily_log_return_std=_std(values),
-                end_date=return_dates[-1],
+                end_date=daily[-1][0],
             )
 
     downside_window = int(config["downside_volatility_days"])
-    if len(daily_returns) < downside_window:
-        result["downside_vol_63d"] = _missing_history(
-            "downside_vol_63d", downside_window, len(daily_returns), "daily returns"
-        )
+    values, reason = _return_window(daily, downside_window)
+    if reason:
+        result["downside_vol_63d"] = FeatureValue.missing(reason)
     else:
-        downside = [value for value in daily_returns[-downside_window:] if value < 0]
+        downside = [value for value in values if value < 0]
         if len(downside) < 2:
             result["downside_vol_63d"] = FeatureValue.missing(
                 f"need at least 2 negative daily returns, have {len(downside)}"
@@ -170,13 +180,12 @@ def compute_technical(
 
     short_window = int(config["volatility_ratio_short_days"])
     long_window = int(config["volatility_ratio_long_days"])
-    if len(daily_returns) < long_window:
-        result["vol_ratio_21_126"] = _missing_history(
-            "vol_ratio_21_126", long_window, len(daily_returns), "daily returns"
-        )
+    values, reason = _return_window(daily, long_window)
+    if reason:
+        result["vol_ratio_21_126"] = FeatureValue.missing(reason)
     else:
-        short_vol = _std(daily_returns[-short_window:]) * annualizer
-        long_vol = _std(daily_returns[-long_window:]) * annualizer
+        short_vol = _std(values[-short_window:]) * annualizer
+        long_vol = _std(values) * annualizer
         if long_vol == 0:
             result["vol_ratio_21_126"] = FeatureValue.missing(
                 "126-day volatility is zero"
@@ -190,78 +199,62 @@ def compute_technical(
 
     for name, window in config["sma_days"].items():
         length = int(window)
-        if len(closes) < length:
-            result[name] = _missing_history(name, length, len(closes), "trading days")
-        elif not all(math.isfinite(value) and value > 0 for value in closes[-length:]):
-            result[name] = FeatureValue.missing("adjusted close history contains invalid values")
+        _, levels, reason = index.last_window(length, last_date)
+        if reason:
+            result[name] = FeatureValue.missing(reason)
         else:
-            average = statistics.mean(closes[-length:])
+            average = statistics.mean(levels)
             result[name] = FeatureValue.ok(
-                last_close / average - 1.0,
-                last_adj_close=last_close,
-                moving_average=average,
+                levels[-1] / average - 1.0,
+                index_over_mean=levels[-1] / average,
                 observations=length,
             )
 
     range_window = int(config["range_days"])
-    if len(closes) < range_window:
-        result["pos_in_52w_range"] = _missing_history(
-            "pos_in_52w_range", range_window, len(closes), "trading days"
-        )
+    _, levels, reason = index.last_window(range_window, last_date)
+    if reason:
+        result["pos_in_52w_range"] = FeatureValue.missing(reason)
     else:
-        # The low/high come from adj_close itself: mixing an adj_close level with
-        # unadjusted high/low would depend on dividends paid after the cutoff.
-        window_closes = closes[-range_window:]
-        if not all(math.isfinite(value) and value > 0 for value in window_closes):
+        # Low/high come from the total-return index itself, so the position is
+        # a ratio of index levels and does not depend on the index's scale.
+        high, low = max(levels), min(levels)
+        if high <= low:
             result["pos_in_52w_range"] = FeatureValue.missing(
-                "adjusted close history contains invalid values"
+                "52-week high is not greater than the 52-week low"
             )
         else:
-            high, low = max(window_closes), min(window_closes)
-            if high <= low:
-                result["pos_in_52w_range"] = FeatureValue.missing(
-                    "52-week high is not greater than the 52-week low"
-                )
-            else:
-                result["pos_in_52w_range"] = FeatureValue.ok(
-                    (last_close - low) / (high - low),
-                    last_adj_close=last_close,
-                    low_252=low,
-                    high_252=high,
-                )
+            result["pos_in_52w_range"] = FeatureValue.ok(
+                (levels[-1] - low) / (high - low),
+                low_over_last=low / levels[-1],
+                high_over_last=high / levels[-1],
+            )
 
     drawdown_window = int(config["drawdown_days"])
-    if len(closes) < drawdown_window:
-        result["max_drawdown_126d"] = _missing_history(
-            "max_drawdown_126d", drawdown_window, len(closes), "trading days"
-        )
+    _, levels, reason = index.last_window(drawdown_window, last_date)
+    if reason:
+        result["max_drawdown_126d"] = FeatureValue.missing(reason)
     else:
-        window_closes = closes[-drawdown_window:]
-        if not all(math.isfinite(value) and value > 0 for value in window_closes):
-            result["max_drawdown_126d"] = FeatureValue.missing(
-                "adjusted close history contains invalid values"
-            )
-        else:
-            peak = window_closes[0]
-            worst = 0.0
-            for close in window_closes:
-                peak = max(peak, close)
-                worst = min(worst, close / peak - 1.0)
-            result["max_drawdown_126d"] = FeatureValue.ok(
-                worst, observations=len(window_closes)
-            )
+        peak = levels[0]
+        worst = 0.0
+        for level in levels:
+            peak = max(peak, level)
+            worst = min(worst, level / peak - 1.0)
+        result["max_drawdown_126d"] = FeatureValue.ok(worst, observations=len(levels))
 
     rsi_window = int(config["rsi_days"])
-    rsi_changes: list[float] = []
-    for previous, current in zip(closes, closes[1:]):
-        if previous > 0 and current > 0 and math.isfinite(previous) and math.isfinite(current):
-            # Wilder RSI on adj_close differences; a later dividend rescales all
-            # visible levels by one constant, which cancels in avg gain / avg loss.
-            rsi_changes.append(current - previous)
+    # Wilder RSI on index differences inside the latest gap-free segment; the
+    # index scale cancels in avg gain / avg loss.
+    last_segment = index.segment(last_date) if dates else None
+    segment_levels = [
+        level for day, level in zip(dates, closes) if index.segment(day) == last_segment
+    ]
+    rsi_changes = [right - left for left, right in zip(segment_levels, segment_levels[1:])]
     if len(rsi_changes) < rsi_window:
-        result["rsi_14"] = _missing_history(
-            "rsi_14", rsi_window, len(rsi_changes), "daily returns"
-        )
+        reason = f"need {rsi_window} daily returns, have {len(rsi_changes)}"
+        if len(segment_levels) < len(dates):
+            gap = index.gaps[-1].describe() if index.gaps else "chain break"
+            reason += f" since the last gap ({gap})"
+        result["rsi_14"] = FeatureValue.missing(reason)
     else:
         gains = [max(value, 0.0) for value in rsi_changes[:rsi_window]]
         losses = [max(-value, 0.0) for value in rsi_changes[:rsi_window]]
@@ -310,12 +303,12 @@ def compute_technical(
                     long_mean=long_mean,
                 )
 
-    spy_frame = spy_prices.loc[
-        pd.to_datetime(spy_prices["event_time"]).dt.date <= as_of
-    ].reset_index(drop=True) if not spy_prices.empty else pd.DataFrame()
-    spy_dates, spy_returns = _daily_returns(spy_frame)
-    ticker_return_by_date = dict(zip(return_dates, daily_returns))
-    spy_return_by_date = dict(zip(spy_dates, spy_returns))
+    spy_index = TotalReturnIndex.from_frame("SPY", spy_prices)
+    # A NULL daily return (across a gap) simply does not overlap; nothing is filled.
+    ticker_return_by_date = {day: value for day, value, _ in daily if value is not None}
+    spy_return_by_date = {
+        day: value for day, value, _ in _daily_returns(spy_index, as_of) if value is not None
+    }
     aligned_dates = sorted(set(ticker_return_by_date) & set(spy_return_by_date))
     for name, window_key, minimum_key in (
         ("beta_252d", "beta_days", "beta_min_overlapping_days"),
@@ -353,6 +346,8 @@ def compute_technical(
                     end_date=pairs[-1],
                 )
 
+    price_dates = [pd.Timestamp(value).date() for value in prices["event_time"]]
+    last_date = price_dates[-1] if price_dates else as_of
     yield_window = int(settings["calendar_days_per_year"])
     window_start = last_date - timedelta(days=yield_window)
     close_rows = prices.loc[prices["event_time"].eq(last_date)]
@@ -366,12 +361,12 @@ def compute_technical(
         result["dividend_yield_ttm"] = FeatureValue.missing(
             "visible close is missing or non-positive"
         )
-    elif dates[0] > window_start:
+    elif price_dates[0] > window_start:
         # The price feed records a dividend row only when one was paid, so an
         # absent row means "none paid" only where the price history covers the
         # whole trailing window.
         result["dividend_yield_ttm"] = FeatureValue.missing(
-            f"price history starts {dates[0]}, after the trailing-window start {window_start}"
+            f"price history starts {price_dates[0]}, after the trailing-window start {window_start}"
         )
     else:
         in_window = prices.loc[pd.to_datetime(prices["event_time"]).dt.date > window_start]

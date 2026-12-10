@@ -39,6 +39,9 @@ class ProjectSettings(BaseModel):
     finnhub_max_requests_per_minute: int = Field(default=30, gt=0, le=60)
     news_lookback_days_before_grid: int = Field(default=28, ge=0)
     news_window_days: int = Field(default=14, gt=0)
+    # News windows ending more than this many days before today are recorded MISSING
+    # without a request: the Finnhub free plan serves only about one year of history.
+    news_max_history_days: int = Field(default=400, gt=0)
 
 
 class TickerConfig(BaseModel):

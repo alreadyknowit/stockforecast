@@ -38,13 +38,84 @@ release date. The future as-of layer must select the latest available vintage
 separately for each observation (`event_time`) with `available_time` on or
 before the as-of date.
 
-Feature returns and price-relative technical features use `adj_close` only as
-ratios between two dates visible by the as-of cutoff. They never use an
-adjusted-close level as a feature. The provider retroactively rescales adjusted
-prices for later dividends, so ratios between two dates both on or before the
-cutoff remain invariant. Valuation reconstructs market capitalization on the
+### Total-return index (all returns, targets, and return-based features)
+
+Returns are computed from a daily **total-return index** built by
+`asof.total_return_index(store, scope, key, as_of, start, end)` (in memory:
+`AsOfPanel.total_return_index`). It reads only visible raw `close`, `dividend`
+and `split_ratio` rows, never the provider's `adj_close`:
+
+1. Put every close on one split basis with the same reconstruction used for
+   market cap: a stored close is split-adjusted to its own fetch date, so
+   multiplying by the split ratios with ex-date in (day, fetch date] gives the
+   quote actually traded that day; dividing by the split ratios with ex-date in
+   (day, index end] restates it on the end date's basis. Cash dividends
+   (ex-date d) get the same factor.
+2. Chain daily factors `f_i = (close_i + dividend_i) / close_{i-1}` and
+   `I_i = I_{i-1} · f_i` (I = 1 on the first day).
+
+Why it does not depend on the fetch date: yfinance's `adj_close` is rescaled by
+every dividend up to the fetch date, so two fetches store `adj_close` on
+different bases and a ratio across them is off by the dividends in between.
+The index uses only quantities that are fixed once a day has traded (the raw
+close and the dividend paid on its ex-date), plus explicit split ratios to
+convert share bases. Rows from any number of fetches therefore chain into the
+same index, and incremental fetches lose no labels. On a single fetch the
+12-week ratios match `adj_close` ratios closely but not exactly, because
+yfinance uses a multiplicative dividend adjustment (`1 − dividend / previous
+close`). Observed maximum relative difference over every 12-week window of the
+stored history: AAPL 0.0078%, SPY 0.0040%, QQQ 0.0032%, XLK 0.0044% (XLK
+across its 2025-12-05 split). Over the AAPL grid, `ret_12w` and `y_total`
+changed by at most 0.00009 and 0.00008.
+
+The index is a **ratio tool only**: like `adj_close` its level means nothing
+and is never used as a feature. `ret_*`, `mom_12_1`, relative and sector
+returns, SMA ratios, 52-week range position, drawdown, RSI, volatility, beta,
+correlation, the SPY/QQQ market features, `earnings_reaction_abn`, and the
+targets all read it as ratios. A missing trading day (a SPY session without a
+close for the symbol, a NULL close, or a MISSING/ERROR coverage-ledger range)
+**breaks the chain**: any ratio across the gap is NULL with the gap's date in
+the reason. Nothing is filled. Rolling-window features need the whole window
+inside one gap-free stretch.
+
+Valuation reconstructs market capitalization on the
 actual share basis by undoing split rescaling in the stored close and scaling
 filing share counts only for splits already effective by the cutoff.
+
+## Universe check (`universe check`)
+
+`python -m stockforecast universe check [--tickers-file configs/tickers.yaml]
+[--write configs/tickers_checked.yaml]` checks every ticker of a tickers file
+with the existing SEC EDGAR and price clients (their rate limits and the SEC
+ticker-map cache) and writes nothing to the store. One row per ticker:
+
+| status | rule | meaning |
+| --- | --- | --- |
+| FAIL | `no_cik` | ticker not in the SEC ticker map |
+| FAIL | `foreign_filer` | newest annual report is not a 10-K (20-F, 40-F) |
+| FAIL | `no_annual_report` | the CIK has no 10-K/20-F/40-F at all (e.g. a new holding company; its history sits under the predecessor CIK) |
+| FAIL | `multi_class` | newest 10-K/10-Q has more than one `dei:EntityCommonStockSharesOutstanding` value for one accession and date |
+| FAIL | `too_new` | first daily price is after the first grid week |
+| FAIL | `stale` | last daily price is more than 7 calendar days old |
+| FAIL | `sector` | sector or sector_etf missing, or the sector ETF has no prices |
+| FAIL | `edgar_error` / `price_error` | a request failed, so the ticker could not be verified |
+| WARN | `small_sector` | fewer than `xs.min_sector_size` passing tickers in the sector |
+| WARN | `ambiguous_ticker` | one or two letters, or an ordinary English word |
+
+The share count comes from SEC's `companyconcept` endpoint (one XBRL tag of
+the same company-facts data). That endpoint omits facts reported only per
+share class, so many multi-class companies show the note `no dei share count`
+instead of `multi_class`; for them `market_cap` is NULL ("input
+dei:EntityCommonStockSharesOutstanding not visible"), not wrong. The note does
+not change the status.
+
+It prints per-sector and per-status totals, writes a copy of the input keeping
+only PASS and WARN entries (with their comments) plus a header line with the
+check date and the removed tickers with reasons, and exits with code 1 if any
+ticker FAILs (after writing the file).
+
+`fetch prices`, `fetch edgar`, `fetch news`, and `features score-news` print
+one progress line per ticker: `[index/total] TICKER: items=N, elapsed, ETA`.
 
 ## Global, Fed-expectation, market, and cross-sectional features
 
@@ -125,7 +196,7 @@ commit pinned in `configs/features.yaml` (`news.model_revision`).
   whose 16:00 America/New_York close (DST-aware, `calendar_utils`) is after the
   8-K's acceptance; d0 the session before, d2 the session after. If d2 has not
   closed by as_of, the previous 2.02 event is used. NULL if that event is older
-  than 120 days or any of the four adjusted closes is not visible.
+  than 120 days or any of the four total-return index values is not visible.
 - **Form 4 features measure filing activity only**, not net insider buying or
   selling: transaction detail (direction, shares, price) is not stored.
 
@@ -141,11 +212,19 @@ commit pinned in `configs/features.yaml` (`news.model_revision`).
   by that observation's `available_time`. `scored_at` is audit information only.
 - Dedupe: identical headlines (lowercased, whitespace collapsed) for the same
   ticker within 3 days count once (the earliest is kept). Relevance: the
-  headline contains the ticker or an alias from `configs/tickers.yaml`
-  (`aliases`, optional) as a whole word, case-insensitive ("Applebee's" is not
-  Apple). Item tone s = p_positive - p_negative; a visible but unscored relevant
+  headline contains the ticker as an uppercase whole word, optionally prefixed
+  with `$` (case-sensitive: for DE, "Banco de Chile" is not relevant, "Deere (DE)
+  beats" is), or an alias from `configs/tickers.yaml` (`aliases`, optional) as a
+  whole word, case-insensitive ("Applebee's" is not Apple). Item tone s = p_positive - p_negative; a visible but unscored relevant
   item makes the tone features NULL ("N headlines not scored; run features
   score-news").
+- **Provider history limit (`news_max_history_days`, default 400, in
+  `configs/settings.yaml`).** The Finnhub free plan served nothing before about
+  2025-12-11 for AAPL (about one year back). `fetch news` therefore does not
+  request windows that end more than `news_max_history_days` before today: it
+  records them in the ledger as MISSING with reason `older than provider free
+  history (news_max_history_days=<n>)`, without a request. Existing ledger rows
+  are untouched; `--dry-run` shows these windows as "WOULD record MISSING".
 - **News history start versus the ledger.** The ledger can be OK before the
   first stored article: for AAPL the ledger is OK from 2025-11-28 (the provider
   answered with empty windows) but the first stored article is 2025-12-11 (the
@@ -180,9 +259,10 @@ only the window); run `features build-xs` afterwards for the `xs` columns.
 
 Target for grid Friday t and horizon h = `horizon_weeks`:
 
-- `base_day` = latest SPY trading date on or before t; base = `adj_close` there.
+- `base_day` = latest SPY trading date on or before t; base = total-return
+  index I there.
 - Target week = the Monday..Friday week ending on Friday t + h weeks;
-  target days = SPY trading days in it. `avg` = mean `adj_close` over all of
+  target days = SPY trading days in it. `avg` = mean I over all of
   them. If any target day lacks a stock price (or the week has none), all
   targets are NULL with `label_status` MISSING and a reason naming the days.
 - `y_total = ln(avg / base)`; `y_spy`, `y_sector` the same for SPY and the
@@ -193,9 +273,10 @@ Target for grid Friday t and horizon h = `horizon_weeks`:
   prediction.
 
 Prices are read through the as-of layer at the latest stored SPY price time.
-`adj_close` is only used as a ratio of dates from the same fetch (otherwise the
-row is MISSING), so later dividend or split rescaling cancels. **`y_total` is
-therefore a total-return target: dividends paid inside the 12 weeks are
+I is the total-return index above, so rows from different fetches chain
+together and a gap between base and target makes the row MISSING with the gap
+named. **`y_total` is
+a total-return target: dividends paid inside the 12 weeks are
 included.** The price forecast is `close_t * exp(predicted y_total)`, where
 `close_t` is the raw close on `base_day` (`base_close`); this is an
 approximation that ignores dividends.
@@ -212,3 +293,103 @@ their base feature.
 Inspect with `dataset summary`, `dataset show TICKER --date YYYY-MM-DD`, and
 `dataset leak-check` (label time = as_of + h weeks, every target day after
 `base_day`, every feature row carries the row's as_of, late labels PENDING).
+
+## Module predictors (walk-forward)
+
+`python -m stockforecast train modules --all` trains one predictor per module
+group plus three baselines on the latest dataset (`data/datasets/latest.json`)
+and fills the derived DuckDB table `module_predictions` (rebuildable; rerunning
+replaces the rows of the modules it trains). `--module NAME` trains one group or
+baseline. Every parameter is in `configs/model.yaml` (`walk_forward`,
+`predictor`, `explain`). No model is saved and modules are not combined here.
+
+Walk-forward schedule:
+
+- Prediction dates are every grid Friday (warmup and window).
+- The training set at retrain date R = rows with `label_status` OK and
+  `label_available_time <= grid_as_of(R)`; nothing else. With 12-week labels the
+  newest usable grid date is about R - 12 weeks.
+- The first retrain date is the first grid Friday whose training set has at
+  least `min_train_dates` distinct grid dates and `min_train_rows` rows; then
+  every `retrain_every_weeks` grid weeks. A prediction for T uses the model of
+  the latest retrain date <= T. Before the first retrain every prediction is
+  SKIPPED with the counts that were too small.
+- Per fold, `feature_tiers` runs on that fold's training rows: core + flagged
+  features of the group are used, experimental ones are excluded (listed per
+  prediction in `features_excluded` and per fold in `data/train_logs/`). A
+  group with no usable feature is SKIPPED ("all features experimental in this
+  fold"). NULL values reach the model as NaN; nothing is imputed.
+
+Targets: stock groups (price, fundamental, valuation, events, news) are pooled
+across tickers on `y_excess`. The regime group (macro + fed + market) is
+date-level: one row per grid date on `y_spy`; training fails loudly if its
+features differ across tickers on a date. The later combination step will be
+**`y_total_hat = y_spy_hat + combined y_excess_hat`**.
+
+Model: sklearn `HistGradientBoostingRegressor` (squared error, depth 3,
+learning rate 0.05, 200 iterations, `min_samples_leaf = max(20, 5% of training
+rows)`, L2 1.0, no early stopping, fixed `random_state`). Baselines on the same
+folds: `baseline_zero` (0 for `y_excess`, `y_spy`, and `y_total` = "price stays
+the same"), `baseline_ticker_mean` (the ticker's mean training `y_excess`; NULL
+below `min_ticker_labels`), `baseline_market_mean` (mean training `y_spy`).
+
+`train modules --explain-fold MODULE --date YYYY-MM-DD` prints the fold in use
+on that date: retrain date, training date range, `train_label_until`, row
+counts, every feature's tier and missing share, and the top permutation
+importances on the training rows.
+
+`report modules [--phase window|warmup|all]` scores predictions with status OK
+on label-OK rows: count, MAE, RMSE, out-of-sample R^2 versus `baseline_zero`
+(1 - SSE / SSE of predicting 0), IC (Spearman of prediction and realized value
+per grid date, averaged; NA unless at least `xs.min_universe` tickers that
+date), the IC t-statistic only on non-overlapping dates (every 12th grid date)
+and, for regime, the sign hit rate on those dates. The same table follows for
+the first and second half of the phase. Overlapping 12-week labels make
+adjacent weeks nearly duplicate samples, so only the non-overlapping statistics
+are close to independent.
+
+## Combined forecast and final model
+
+`python -m stockforecast train combine` learns how much to trust each module
+and fills two derived DuckDB tables, `combine_weights` and
+`combined_predictions` (rebuildable; every run replaces both). Settings are in
+`configs/model.yaml` → `combine`.
+
+- Excess part: `y_excess_hat = Σ w_m · pred_m` over price, fundamental,
+  valuation, events, news and `baseline_ticker_mean`. Market part:
+  `y_spy_hat = a · pred_regime + b · pred_baseline_market_mean`.
+  `y_total_hat = y_spy_hat + y_excess_hat`; `price_hat = base_close ·
+  exp(y_total_hat)` (approximation: base_close is the raw close at base_day,
+  y_total is a log return of the target week's average total-return index).
+- Every weight ≥ 0 and the weights of a part sum to ≤ 1. The rest, `w_zero`,
+  is the weight of the zero ("no change") forecast. Objective: MSE on the fit
+  rows + `lambda · ||w − w_prior||²`, `w_prior` = equal weights summing to
+  `prior_total`; scipy SLSQP, and a solver that does not converge is an error.
+- Lag rule: a fit at grid date T uses only rows with `label_status` OK and
+  `label_available_time <= grid_as_of(T)`, with the module predictions already
+  stored for them (out of sample). The first fit is the first grid Friday with
+  any OK module prediction; refits every `retrain_every_weeks`. Fewer than
+  `min_weight_dates` label dates → `w_prior`, status PRIOR. Weights fit at T
+  apply to grid dates T .. next fit.
+- A module enters a fit only with OK predictions on ≥ `min_module_coverage` of
+  the fit's training rows (label-OK rows with at least one OK prediction of
+  the part). If an eligible module has no prediction for a row, its weight
+  goes to `w_zero` for that row (no renormalization) and `weight_coverage`
+  (share of the non-zero weight that was available) drops below 1.
+
+`report combined [--phase window|warmup|all]` prints the `report modules`
+table with the combined `y_excess_hat`, `y_spy_hat` and `y_total_hat` added
+(module `combined`, scored on rows with status OK or PRIOR), the mean
+`weight_coverage × integrity_score`, a weight history (one line per refit) and
+the average weights in effect over the phase.
+
+`python -m stockforecast train final` trains every module predictor, the
+regime predictor and the two mean baselines on all rows with label OK and
+`label_available_time <=` the latest stored SPY price time (same tiers,
+minimums and parameters as the walk-forward folds), takes the latest combine
+weights and saves `models/model_<YYYYMMDD_HHMMSS>/`: `predictors/*.joblib`,
+`weights.json`, `features.json`, `info.json`, `residuals.json` (out-of-sample
+`y_total` residual quantiles over window rows) and `model_card.md`. A folder is
+never overwritten; `models/latest.json` points to the newest. After saving it
+reloads the folder and checks that the last fold's rows re-predict identically.
+`models list` and `models show ID|latest` print the folders and the card.

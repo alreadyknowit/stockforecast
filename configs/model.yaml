@@ -19,3 +19,68 @@ module_groups:
   events: [events]
   news: [news]
   regime: [macro, fed, market]
+
+# Walk-forward training of one predictor per module group (Prompt 12 on).
+# Prediction dates are every grid Friday (warmup and window). The first retrain
+# date is the first grid Friday whose training set meets both minimums; later
+# retrains follow every retrain_every_weeks grid weeks. A training set at
+# retrain date R holds rows with label_status OK and
+# label_available_time <= grid_as_of(R), nothing else.
+walk_forward:
+  retrain_every_weeks: 4
+  min_train_dates: 26
+  min_train_rows: 100
+  # baseline_ticker_mean is NULL for a ticker with fewer training labels.
+  min_ticker_labels: 8
+  # Stock modules are pooled across tickers on this target; the regime group
+  # (date-level features) is trained on regime_target, one row per grid date.
+  stock_target: y_excess
+  regime_group: regime
+  regime_target: y_spy
+
+# sklearn HistGradientBoostingRegressor parameters of every module predictor.
+# min_samples_leaf = max(min_samples_leaf_floor, ceil(min_samples_leaf_share x training rows)).
+predictor:
+  loss: squared_error
+  max_depth: 3
+  learning_rate: 0.05
+  max_iter: 200
+  min_samples_leaf_floor: 20
+  min_samples_leaf_share: 0.05
+  l2_regularization: 1.0
+  early_stopping: false
+  random_state: 0
+
+# `train modules --explain-fold`: permutation importances on the training rows.
+explain:
+  permutation_repeats: 5
+  top_importances: 10
+  random_state: 0
+
+# Combination of the module predictions into one forecast (Prompt 13 on).
+#   excess part: y_excess_hat = sum_m w_m * pred_m over the stock modules
+#                (price, fundamental, valuation, events, news, baseline_ticker_mean)
+#   market part: y_spy_hat = a * pred_regime + b * pred_baseline_market_mean
+# Every weight >= 0 and the weights of a part sum to <= 1; the remainder is
+# w_zero, the weight of the implicit "no change" (zero) forecast.
+# Objective per part: MSE on the fit rows + lambda * ||w - w_prior||^2, with
+# w_prior equal weights over the eligible modules summing to prior_total.
+# lambda is on the scale of squared 12-week log returns (MSE of zero ~ 0.005),
+# so 0.001 is a mild pull toward the prior. Solved with scipy SLSQP; a solver
+# that does not converge is an error.
+# Schedule: the first fit date is the first grid Friday with any OK module
+# prediction; refits every retrain_every_weeks grid weeks. A fit at T uses
+# rows with label_status OK and label_available_time <= grid_as_of(T) only,
+# and is applied to grid dates T .. next fit date (exclusive).
+combine:
+  prior_total: 0.5
+  lambda: 0.001
+  # A module enters a fit only if it has OK predictions on at least this share
+  # of the fit's training rows (label-OK rows with at least one OK prediction
+  # of the part's modules).
+  min_module_coverage: 0.6
+  # Fewer distinct label dates in the fit rows -> w_prior, status PRIOR.
+  min_weight_dates: 12
+  retrain_every_weeks: 4
+  solver_max_iter: 500
+  solver_ftol: 1.0e-10

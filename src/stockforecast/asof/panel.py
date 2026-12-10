@@ -6,6 +6,8 @@ from datetime import date, datetime, timezone
 
 import pandas as pd
 
+from stockforecast.asof.ledger import LedgerView
+from stockforecast.asof.returns import TotalReturnIndex, build_total_return_index
 from stockforecast.store import Store
 
 
@@ -76,6 +78,41 @@ class AsOfPanel:
             )
             .drop_duplicates(identity, keep="last")
             .reset_index(drop=True)
+        )
+
+
+    def total_return_index(
+        self,
+        as_of: datetime | date,
+        start: date | None = None,
+        end: date | None = None,
+        calendar: list[date] | None = None,
+        ledger: LedgerView | None = None,
+    ) -> TotalReturnIndex:
+        """Total-return index from rows visible at ``as_of`` (see ``asof.returns``).
+
+        ``start`` defaults to the first visible row, ``end`` to the as_of date.
+        Split rows with later ex-dates are read only to undo the provider's
+        rescaling of the visible closes, never as facts.
+        """
+        if self.dataset != "price_daily":
+            raise ValueError("a total-return index needs price_daily rows")
+        rows = self.at(as_of)
+        cutoff = _utc_naive(as_of)
+        if end is None:
+            end = cutoff.date()
+        if start is None:
+            start = (
+                pd.Timestamp(rows["event_time"].min()).date() if not rows.empty else end
+            )
+        return build_total_return_index(
+            self.key,
+            rows,
+            start,
+            end,
+            split_rows=self.split_rescaling_rows(min(end, cutoff.date())),
+            calendar=calendar,
+            ledger=ledger,
         )
 
 

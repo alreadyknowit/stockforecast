@@ -76,7 +76,7 @@ def _sessions(start: date, end: date) -> list[date]:
 def _price_frame(days: list[date], as_of: datetime, scale: float) -> pd.DataFrame:
     visible = [day for day in days if _utc(day) <= as_of]
     return pd.DataFrame(
-        {"event_time": visible, "adj_close": [scale + index for index, _ in enumerate(visible)]}
+        {"event_time": visible, "tr_index": [scale + index for index, _ in enumerate(visible)]}
     )
 
 
@@ -192,9 +192,9 @@ def test_earnings_reaction_session_timing(tmp_path: Path, accepted, d0, d1, d2) 
     assert (value.details["d0"], value.details["d1"], value.details["d2"]) == (
         d0.isoformat(), d1.isoformat(), d2.isoformat()
     )
-    prices = value.details["prices"]
-    expected = math.log(prices["AAPL_adj_close_d2"] / prices["AAPL_adj_close_d0"]) - math.log(
-        prices["SPY_adj_close_d2"] / prices["SPY_adj_close_d0"]
+    prices = value.details["tr_index"]
+    expected = math.log(prices["AAPL_tr_index_d2"] / prices["AAPL_tr_index_d0"]) - math.log(
+        prices["SPY_tr_index_d2"] / prices["SPY_tr_index_d0"]
     )
     assert value.value == pytest.approx(expected)
     assert value.details["accession"] == "e1"
@@ -237,12 +237,20 @@ def _news(news_id: str, available: datetime, headline: str, key: str = "AAPL") -
 def test_relevance_is_whole_word_and_uses_aliases() -> None:
     apple = relevance_pattern("AAPL", ["Apple"])
     assert apple.search("Apple's iPhone sales beat")
-    assert apple.search("aapl gains")
+    assert apple.search("AAPL gains") and apple.search("$AAPL gains")
+    assert not apple.search("aapl gains")
     assert not apple.search("Applebee's opens new stores")
     assert not apple.search("Pineapple prices jump")
     jnj = relevance_pattern("JNJ", ["Johnson & Johnson", "J&J"])
     assert jnj.search("J&J talc ruling") and jnj.search("johnson & johnson earnings")
     assert not relevance_pattern("XOM", []).search("Exxon output rises")
+
+
+def test_ticker_relevance_is_case_sensitive() -> None:
+    deere = relevance_pattern("DE", ["Deere"])
+    assert not deere.search("Banco de Chile reports profit")
+    assert deere.search("Deere (DE) beats estimates")
+    assert deere.search("$DE rallies") and deere.search("deere cuts outlook")
 
 
 def test_dedupe_identical_headlines_within_three_days_keeps_earliest() -> None:
@@ -442,7 +450,7 @@ def test_events_and_news_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     )
     assert explained.exit_code == 0, explained.stdout
     for text in ("earn2", "'d0': '2026-04-30'", "'d1': '2026-05-01'", "'d2': '2026-05-04'",
-                 "AAPL_adj_close_d0", "SPY_adj_close_d2"):
+                 "AAPL_tr_index_d0", "SPY_tr_index_d2"):
         assert text in explained.stdout, text
     news = runner.invoke(
         cli.app, ["features", "explain", "AAPL", "--date", "2026-06-26", "--feature",

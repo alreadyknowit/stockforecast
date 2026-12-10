@@ -26,11 +26,67 @@ class TierThresholds(BaseModel):
         return self
 
 
+class WalkForwardConfig(BaseModel):
+    """Retrain schedule, training-set minimums and targets of the module predictors."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    retrain_every_weeks: int = Field(default=4, ge=1)
+    min_train_dates: int = Field(default=26, ge=1)
+    min_train_rows: int = Field(default=100, ge=1)
+    min_ticker_labels: int = Field(default=8, ge=1)
+    stock_target: str = "y_excess"
+    regime_group: str = "regime"
+    regime_target: str = "y_spy"
+
+
+class PredictorConfig(BaseModel):
+    """HistGradientBoostingRegressor parameters (min_samples_leaf from floor and share)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    loss: str = "squared_error"
+    max_depth: int = Field(default=3, ge=1)
+    learning_rate: float = Field(default=0.05, gt=0)
+    max_iter: int = Field(default=200, ge=1)
+    min_samples_leaf_floor: int = Field(default=20, ge=1)
+    min_samples_leaf_share: float = Field(default=0.05, ge=0, le=1)
+    l2_regularization: float = Field(default=1.0, ge=0)
+    early_stopping: bool = False
+    random_state: int = 0
+
+
+class ExplainConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    permutation_repeats: int = Field(default=5, ge=1)
+    top_importances: int = Field(default=10, ge=1)
+    random_state: int = 0
+
+
+class CombineConfig(BaseModel):
+    """Constrained, lagged combination of the module predictions (configs/model.yaml combine)."""
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    prior_total: float = Field(default=0.5, ge=0, le=1)
+    penalty: float = Field(default=0.001, ge=0, alias="lambda")
+    min_module_coverage: float = Field(default=0.6, ge=0, le=1)
+    min_weight_dates: int = Field(default=12, ge=1)
+    retrain_every_weeks: int = Field(default=4, ge=1)
+    solver_max_iter: int = Field(default=500, ge=1)
+    solver_ftol: float = Field(default=1e-10, gt=0)
+
+
 class ModelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     tiers: TierThresholds
     module_groups: dict[str, list[str]]
+    walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
+    predictor: PredictorConfig = Field(default_factory=PredictorConfig)
+    explain: ExplainConfig = Field(default_factory=ExplainConfig)
+    combine: CombineConfig = Field(default_factory=CombineConfig)
 
 
 def load_model_config(config_dir: Path | str | None = None) -> ModelConfig:
@@ -86,7 +142,11 @@ def feature_groups(
 
 
 __all__ = [
+    "CombineConfig",
+    "ExplainConfig",
     "ModelConfig",
+    "PredictorConfig",
+    "WalkForwardConfig",
     "TierThresholds",
     "feature_groups",
     "load_model_config",

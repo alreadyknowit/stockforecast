@@ -23,6 +23,9 @@ SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 SEC_COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 SEC_SUBMISSION_FILE_URL = "https://data.sec.gov/submissions/{name}"
+SEC_COMPANYCONCEPT_URL = (
+    "https://data.sec.gov/api/xbrl/companyconcept/CIK{cik}/{taxonomy}/{tag}.json"
+)
 TICKER_CACHE_NAME = "company_tickers.json"
 TICKER_CACHE_MAX_AGE = timedelta(days=7)
 FACT_DATASET = "edgar_fact"
@@ -128,6 +131,18 @@ class EdgarClient:
 
     def get_company_facts(self, cik: str) -> Any:
         return self.get_json(SEC_COMPANYFACTS_URL.format(cik=cik))
+
+    def get_company_concept(self, cik: str, taxonomy: str, tag: str) -> Any | None:
+        """One XBRL concept for one issuer (a small slice of companyfacts); None on 404."""
+        try:
+            return self.get_json(
+                SEC_COMPANYCONCEPT_URL.format(cik=cik, taxonomy=taxonomy, tag=tag)
+            )
+        except requests.HTTPError as error:
+            response = getattr(error, "response", None)
+            if response is not None and int(response.status_code) == 404:
+                return None
+            raise
 
 
 @dataclass
@@ -488,8 +503,17 @@ def fetch_edgar(
     concepts: list[str],
     client: EdgarClient,
     retry_missing: bool = False,
+    progress: Callable[[str, int], None] | None = None,
 ) -> list[EdgarTickerSummary]:
-    """Fetch submissions before companyfacts for every ticker with uncovered dates."""
+    """Fetch submissions before companyfacts for every ticker with uncovered dates.
+
+    ``progress(ticker, facts + filings written)`` is called once per ticker.
+    """
+
+    def report(summary: EdgarTickerSummary) -> None:
+        if progress is not None:
+            progress(summary.ticker, summary.facts_written + summary.filings_written)
+
     run_id = store.begin_run("fetch edgar")
     summaries: list[EdgarTickerSummary] = []
     try:
@@ -506,6 +530,8 @@ def fetch_edgar(
                 )
                 for ticker in tickers
             ]
+            for summary in summaries:
+                report(summary)
             store.end_run(run_id, "nothing to fetch")
             return summaries
         try:
@@ -526,6 +552,7 @@ def fetch_edgar(
                         store, dataset, ticker, ranges, source, run_id, error_reason=reason
                     )
                 summaries.append(summary)
+                report(summary)
             store.end_run(run_id, "issuer ticker list failed")
             return summaries
 
@@ -540,6 +567,7 @@ def fetch_edgar(
             if not fact_ranges and not filing_ranges:
                 summary.nothing_to_fetch = True
                 summaries.append(summary)
+                report(summary)
                 continue
             if ticker not in ciks:
                 reason = "ticker not found in SEC company list"
@@ -558,6 +586,7 @@ def fetch_edgar(
                         missing_reason=reason,
                     )
                 summaries.append(summary)
+                report(summary)
                 continue
 
             cik = ciks[ticker]
@@ -634,6 +663,7 @@ def fetch_edgar(
                 summary.missing.extend(missing)
                 summary.errors.extend(errors)
             summaries.append(summary)
+            report(summary)
         total_conflicts = len(store.key_conflicts.get(run_id, []))
         for summary in summaries:
             summary.key_conflicts = total_conflicts

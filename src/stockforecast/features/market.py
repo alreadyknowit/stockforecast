@@ -1,6 +1,7 @@
 """Global market features (SPY/QQQ) and per-ticker market/sector-relative returns.
 
-Adjusted closes are only used as ratios between two dates visible at as_of.
+Returns read the total-return index (``asof.returns``) only as ratios between
+two dates visible at as_of; the provider's adj_close is not read.
 """
 
 from __future__ import annotations
@@ -12,47 +13,41 @@ from typing import Any
 
 import pandas as pd
 
+from stockforecast.asof import TotalReturnIndex
 from stockforecast.features.types import FeatureSpec, FeatureValue
 
 
-def _series(frame: pd.DataFrame, as_of: date) -> tuple[list[date], list[float]]:
-    if frame.empty or "adj_close" not in frame:
-        return [], []
+def _index(label: str, frame: pd.DataFrame, as_of: date) -> TotalReturnIndex:
+    if frame.empty or "tr_index" not in frame:
+        return TotalReturnIndex(label, [], [])
     selected = frame.loc[pd.to_datetime(frame["event_time"]).dt.date <= as_of]
-    dates: list[date] = []
-    closes: list[float] = []
-    for day, value in zip(selected["event_time"], selected["adj_close"]):
-        if value is None or pd.isna(value):
-            continue
-        dates.append(pd.Timestamp(day).date())
-        closes.append(float(value))
-    return dates, closes
+    return TotalReturnIndex.from_frame(label, selected)
 
 
 def period_return(
     label: str, frame: pd.DataFrame, as_of: date, weeks: int, min_history: int
 ) -> FeatureValue:
-    dates, closes = _series(frame, as_of)
-    if not dates:
+    index = _index(label, frame, as_of)
+    if not len(index):
         return FeatureValue.missing(f"no visible {label} price history")
-    if len(dates) < min_history:
+    if len(index) < min_history:
         return FeatureValue.missing(
-            f"need {min_history} {label} trading days, have {len(dates)}"
+            f"need {min_history} {label} trading days, have {len(index)}"
         )
-    end_date, end_close = dates[-1], closes[-1]
+    end_date = index.days[-1]
     target = end_date - timedelta(days=7 * weeks)
-    index = max((i for i, day in enumerate(dates) if day <= target), default=None)
-    if index is None:
+    start = index.on_or_before(target)
+    if start is None:
         return FeatureValue.missing(f"no visible {label} price on or before {target}")
-    if closes[index] <= 0 or end_close <= 0:
-        return FeatureValue.missing(f"{label} adjusted close must be positive at both dates")
+    ratio = index.ratio(start, end_date)
+    if ratio.value is None:
+        return FeatureValue.missing(str(ratio.reason))
     return FeatureValue.ok(
-        end_close / closes[index] - 1.0,
+        ratio.value - 1.0,
         symbol=label,
-        start_date=dates[index].isoformat(),
+        start_date=start.isoformat(),
         end_date=end_date.isoformat(),
-        start_adj_close=closes[index],
-        end_adj_close=end_close,
+        total_return_ratio=ratio.value,
     )
 
 
@@ -84,47 +79,54 @@ def compute_market(
     for name, weeks in config["return_weeks"].items():
         values[name] = period_return("SPY", spy, as_of, int(weeks), registry[name].min_history)
 
-    dates, closes = _series(spy, as_of)
+    spy_index = _index("SPY", spy, as_of)
+    end = spy_index.days[-1] if len(spy_index) else as_of
     window = int(config["volatility_days"])
-    if len(closes) < window + 1:
+    returns = spy_index.log_returns(as_of)[-window:]
+    if len(returns) < window:
         values["spy_vol_21d"] = FeatureValue.missing(
-            f"need {window + 1} SPY trading days, have {len(closes)}"
+            f"need {window + 1} SPY trading days, have {len(spy_index)}"
         )
-    elif any(value <= 0 for value in closes[-window - 1 :]):
-        values["spy_vol_21d"] = FeatureValue.missing("SPY adjusted close must be positive")
+    elif any(value is None for _, value, _ in returns):
+        values["spy_vol_21d"] = FeatureValue.missing(
+            str(next(reason for _, value, reason in returns if value is None))
+        )
     else:
-        tail = closes[-window - 1 :]
-        returns = [math.log(b / a) for a, b in zip(tail, tail[1:])]
+        daily = [float(value) for _, value, _ in returns if value is not None]
         values["spy_vol_21d"] = FeatureValue.ok(
-            statistics.stdev(returns) * math.sqrt(trading_days),
-            start_date=dates[-window - 1].isoformat(),
-            end_date=dates[-1].isoformat(),
+            statistics.stdev(daily) * math.sqrt(trading_days),
+            start_date=spy_index.days[-window - 1].isoformat(),
+            end_date=end.isoformat(),
         )
 
     window = int(config["drawdown_days"])
-    if len(closes) < window:
+    days, levels, reason = spy_index.last_window(window, end)
+    if len(days) < window:
         values["spy_drawdown_252d"] = FeatureValue.missing(
-            f"need {window} SPY trading days, have {len(closes)}"
+            f"need {window} SPY trading days, have {len(spy_index)}"
         )
+    elif reason:
+        values["spy_drawdown_252d"] = FeatureValue.missing(reason)
     else:
-        peak = max(closes[-window:])
+        peak = max(levels)
         values["spy_drawdown_252d"] = FeatureValue.ok(
-            closes[-1] / peak - 1.0,
-            peak_adj_close=peak,
-            end_adj_close=closes[-1],
-            start_date=dates[-window].isoformat(),
-            end_date=dates[-1].isoformat(),
+            levels[-1] / peak - 1.0,
+            start_date=days[0].isoformat(),
+            end_date=days[-1].isoformat(),
         )
 
     window = int(config["sma_days"])
-    if len(closes) < window:
+    days, levels, reason = spy_index.last_window(window, end)
+    if len(days) < window:
         values["spy_sma200_ratio"] = FeatureValue.missing(
-            f"need {window} SPY trading days, have {len(closes)}"
+            f"need {window} SPY trading days, have {len(spy_index)}"
         )
+    elif reason:
+        values["spy_sma200_ratio"] = FeatureValue.missing(reason)
     else:
-        mean = sum(closes[-window:]) / window
+        mean = sum(levels) / window
         values["spy_sma200_ratio"] = FeatureValue.ok(
-            closes[-1] / mean - 1.0, sma=mean, end_date=dates[-1].isoformat()
+            levels[-1] / mean - 1.0, end_date=days[-1].isoformat()
         )
 
     qqq_return = period_return("QQQ", qqq, as_of, 12, registry["qqq_minus_spy_ret_12w"].min_history)
