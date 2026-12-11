@@ -3234,6 +3234,64 @@ def report_eval(
         )
 
 
+@report_app.command("visual")
+def report_visual(
+    model: str = typer.Option("latest", "--model", help="Model id or 'latest'."),
+    tickers: str = typer.Option(
+        "AAPL,NVDA,XOM", "--tickers", help="Comma-separated tickers for section 5."
+    ),
+) -> None:
+    """Visual report: PNG figures and a self-contained index.html (read-only)."""
+    from stockforecast.evaluate.visual.inputs import load_inputs
+    from stockforecast.evaluate.visual.report import render_figures, write_report
+    from stockforecast.models import registry as model_registry
+
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    wanted = [item.strip().upper() for item in tickers.split(",") if item.strip()]
+    try:
+        inputs = load_inputs(
+            data_dir,
+            model_registry.MODELS_DIR,
+            REPORTS_DIR,
+            model,
+            wanted,
+            _dataset_registry(),
+            load_model_config(),
+            int(resolved.settings.window_weeks),
+            int(load_feature_config()["xs"]["min_universe"]),
+        )
+    except (DatasetError, model_registry.ModelRegistryError) as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    missing = [t for t in wanted if t not in set(inputs.dataset["ticker"])]
+    shown = [t for t in wanted if t not in missing]
+    if missing:
+        typer.echo(f"Not in the dataset (no ticker view): {', '.join(missing)}")
+    typer.echo(
+        f"Model: {inputs.model_path.name if inputs.model_path else 'none'}; dataset "
+        f"{inputs.build_id}; evaluation {inputs.eval_dir.name if inputs.eval_dir else 'none'}"
+    )
+    typer.echo("Drawing figures:")
+    results = render_figures(inputs, shown, typer.echo)
+    created_at = datetime.now(timezone.utc).replace(microsecond=0)
+    folder = REPORTS_DIR / f"visual_{created_at:%Y%m%dT%H%M%SZ}"
+    header = [
+        f"Model: {inputs.model_path.name if inputs.model_path else 'yok'}",
+        f"Veri seti: {inputs.build_id}",
+        f"Değerlendirme raporu: {inputs.eval_dir.name if inputs.eval_dir else 'yok'}",
+        f"Hisseler: {', '.join(shown) or 'yok'}"
+        + (f" (veri setinde olmayan: {', '.join(missing)})" if missing else ""),
+    ]
+    written = write_report(results, folder, header, created_at)
+    notes = [r for r in results if r.png is None]
+    typer.echo("")
+    typer.echo(f"Wrote {folder}")
+    typer.echo(f"  index.html and {len(written)} PNG files")
+    for result in notes:
+        typer.echo(f"  not drawn: {result.key}: {result.note}")
+
+
 @models_app.command("show")
 def models_show(
     identifier: str = typer.Argument(..., metavar="ID", help="Model folder name or 'latest'."),
@@ -3340,6 +3398,7 @@ def universe_check(
 # --------------------------------------------------------------------------- predict
 
 PREDICTIONS_DIR = PROJECT_ROOT / "predictions"
+REPORTS_DIR = PROJECT_ROOT / "reports"
 
 
 def _predict_fetch(resolved: object, specs: list[object]) -> None:

@@ -426,6 +426,10 @@ def test_forbidden_value_filling_patterns_are_absent_from_source() -> None:
         "train/model_config.py": {"random"},
         "train/walk_forward.py": {"random"},
         "evaluate/stats.py": {"random"},
+        # The visual report refits the example fold and draws its illustrative tree with
+        # the configured random_state seeds (determinism); nothing is drawn into the data.
+        "evaluate/visual/context.py": {"random"},
+        "evaluate/visual/learning.py": {"random"},
     }
     violations: list[str] = []
 
