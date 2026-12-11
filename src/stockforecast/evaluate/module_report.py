@@ -19,6 +19,41 @@ from stockforecast.train.target import OK
 from stockforecast.train.walk_forward import BASELINES, STATUS_OK, prepare_frame, regime_frame
 
 PHASES = ("window", "warmup", "all")
+# Evaluation phases on the command line: window (default) = the last window_weeks
+# weeks of the window phase; all-window = every window-phase week (they differ only
+# in grid_mode expanding, once the window outgrows window_weeks).
+EVAL_PHASES = ("window", "all-window", "warmup", "all")
+EARLY_WINDOW = "window_early"
+
+
+def evaluation_frame(
+    dataset: pd.DataFrame, phase: str, window_weeks: int
+) -> tuple[pd.DataFrame, str, str]:
+    """(dataset, phase for the report functions, note) for an evaluation phase.
+
+    ``window``: window-phase weeks before the last ``window_weeks`` are relabeled
+    ``window_early`` (not scored; still in the interval residual pool).
+    ``all-window``: every window-phase week, reported as phase ``window``.
+    """
+    if phase not in EVAL_PHASES:
+        raise ValueError(f"phase must be one of {', '.join(EVAL_PHASES)}")
+    days = sorted(pd.to_datetime(dataset.loc[dataset["phase"] == "window", "grid_date"]).unique())
+    if phase == "all-window":
+        return dataset, "window", f"all-window: all {len(days)} window-phase weeks"
+    if phase != "window":
+        return dataset, phase, phase
+    if len(days) <= window_weeks:
+        return dataset, "window", f"window: {len(days)} window-phase weeks"
+    keep_from = days[-window_weeks] if window_weeks > 0 else None
+    early = (dataset["phase"] == "window") & (
+        True if keep_from is None else pd.to_datetime(dataset["grid_date"]) < keep_from
+    )
+    relabeled = dataset.copy()
+    relabeled.loc[early, "phase"] = EARLY_WINDOW
+    return relabeled, "window", (
+        f"window: the last {window_weeks} of {len(days)} window-phase weeks "
+        "(use --phase all-window for all of them)"
+    )
 
 
 @dataclass
@@ -272,4 +307,13 @@ def format_table(table: pd.DataFrame) -> str:
     return table.map(fmt).to_string(index=False)
 
 
-__all__ = ["PHASES", "ModuleReport", "ReportTable", "build_module_report", "format_table"]
+__all__ = [
+    "EARLY_WINDOW",
+    "EVAL_PHASES",
+    "PHASES",
+    "ModuleReport",
+    "ReportTable",
+    "build_module_report",
+    "evaluation_frame",
+    "format_table",
+]

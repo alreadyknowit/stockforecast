@@ -71,6 +71,7 @@ def _settings(data_dir: Path) -> ProjectSettings:
         data_dir=data_dir,
         models_dir=data_dir,
         lag_weeks_for_weight_learning=0,
+        grid_mode="rolling",
     )
 
 

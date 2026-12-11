@@ -1,12 +1,20 @@
 """Load and validate YAML settings, ticker definitions, and environment secrets."""
 
 import os
+from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_DIR = PROJECT_ROOT / "configs"
@@ -45,6 +53,19 @@ class ProjectSettings(BaseModel):
     # Finnhub company-news returns at most this many items per request; a one-day
     # window that returns this many is stored and recorded TRUNCATED (incomplete).
     news_per_request_cap: int = Field(default=250, gt=0)
+    # expanding: the grid runs from grid_start to the latest completed Friday (the
+    # first warmup_weeks weeks are warmup, the rest window), so labeled weeks are
+    # never dropped. rolling: the last warmup_weeks + window_weeks Fridays.
+    grid_mode: Literal["expanding", "rolling"] = "expanding"
+    grid_start: date | None = None
+
+    @model_validator(mode="after")
+    def _check_grid(self) -> "ProjectSettings":
+        if self.grid_start is not None and self.grid_start.weekday() != 4:
+            raise ValueError(f"grid_start {self.grid_start} must be a Friday")
+        if self.grid_mode == "expanding" and self.grid_start is None:
+            raise ValueError("grid_mode expanding needs grid_start (the first grid Friday)")
+        return self
 
 
 class TickerConfig(BaseModel):

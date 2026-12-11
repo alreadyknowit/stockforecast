@@ -29,7 +29,7 @@ METHOD = "lagged_residual_quantiles"
 STATUS_OK = "OK"
 NO_INTERVAL = "NO_INTERVAL"
 BUCKETS = ("high", "medium", "low")
-POOL_PHASES = ("window", "warmup")
+POOL_PHASES = ("window", "warmup", "window_early")
 
 
 def rule_info(levels: list[float], min_residuals: int, k: float) -> dict[str, Any]:

@@ -44,34 +44,53 @@ def build_feature_values(
     run_id: str,
     write: bool = True,
     on_rows: RowsCallback = _noop,
+    plan: dict[str, list[tuple[date, datetime]]] | None = None,
+    config_hash: str | None = None,
+    on_label: Callable[[str], None] | None = None,
 ) -> int:
     """Compute global and per-ticker modules on ``grid`` [(grid_date, cutoff)]; return row count.
 
+    ``plan`` (label -> grid items; label GLOBAL or the ticker) restricts the work of
+    an incremental build; labels missing from it compute nothing. Every written row
+    carries ``config_hash`` (default: the current configs/features.yaml hash).
     Each ticker (and the global row) is written in its own transaction.
     """
+    if config_hash is None:
+        from stockforecast.features.incremental import feature_config_hash
+
+        config_hash = feature_config_hash()
+
+    def items(label: str) -> list[tuple[date, datetime]]:
+        return grid if plan is None else plan.get(label, [])
+
     global_modules = modules & GLOBAL_MODULES
     ticker_modules = modules & TICKER_MODULES
     row_count = 0
-    if global_modules:
+    if global_modules and items(GLOBAL_LABEL):
         if write:
             store.connection.execute("BEGIN TRANSACTION")
-        for grid_date, cutoff in grid:
+        for grid_date, cutoff in items(GLOBAL_LABEL):
             global_rows = global_rows_for_storage(
                 grid_date, service.compute_global(cutoff), global_modules, run_id
             )
             row_count += len(global_rows)
             on_rows(GLOBAL_LABEL, global_rows)
             if write:
-                store.replace_feature_values(GLOBAL_TICKER, cutoff, global_rows)
+                store.replace_feature_values(GLOBAL_TICKER, cutoff, global_rows, config_hash)
         if write:
             store.connection.execute("COMMIT")
+        if on_label is not None:
+            on_label(GLOBAL_LABEL)
     if not ticker_modules:
         return row_count
     for ticker_config in ticker_configs:
         ticker = ticker_config.ticker.upper()
+        ticker_items = items(ticker)
+        if not ticker_items:
+            continue
         if write:
             store.connection.execute("BEGIN TRANSACTION")
-        for grid_date, cutoff in grid:
+        for grid_date, cutoff in ticker_items:
             computation = service.compute(
                 ticker,
                 cutoff,
@@ -85,7 +104,7 @@ def build_feature_values(
             row_count += len(feature_rows)
             on_rows(ticker, feature_rows)
             if write:
-                store.replace_feature_values(ticker, cutoff, feature_rows)
+                store.replace_feature_values(ticker, cutoff, feature_rows, config_hash)
                 if ticker_modules & {"fundamental", "valuation"}:
                     store.replace_quarterly_flows(
                         ticker,
@@ -96,6 +115,8 @@ def build_feature_values(
                     )
         if write:
             store.connection.execute("COMMIT")
+        if on_label is not None:
+            on_label(ticker)
     return row_count
 
 
@@ -127,13 +148,33 @@ def build_cross_section(
     write: bool = True,
     on_rows: RowsCallback = _noop,
     as_of: datetime | None = None,
+    as_ofs: list[datetime] | None = None,
+    config_hash: str | None = None,
 ) -> XsResult | None:
     """Rank stored same-date base values across ``sectors``' tickers; None if nothing stored.
 
-    ``as_of`` (optional) restricts the work to that one cutoff.
+    ``as_of`` (optional) restricts the work to that one cutoff; ``as_ofs`` (optional,
+    incremental builds) to those cutoffs. When recomputing an as_of, xs rows of
+    tickers no longer in ``sectors`` are removed for it.
     """
+    if config_hash is None:
+        from stockforecast.features.incremental import feature_config_hash
+
+        config_hash = feature_config_hash()
     base_features = xs_base_features(service, base_modules)
-    stored = store.read_feature_values(as_of=as_of)
+    if as_ofs is not None:
+        if not as_ofs:
+            return None
+        if len(as_ofs) <= 20:
+            stored = pd.concat(
+                [store.read_feature_values(as_of=item) for item in as_ofs], ignore_index=True
+            )
+        else:
+            stored = store.read_feature_values()
+            wanted = {pd.Timestamp(item) for item in as_ofs}
+            stored = stored.loc[pd.to_datetime(stored["as_of"]).isin(wanted)]
+    else:
+        stored = store.read_feature_values(as_of=as_of)
     stored = stored.loc[
         stored["ticker"].isin(list(sectors)) & stored["feature"].isin(base_features)
     ]
@@ -159,7 +200,9 @@ def build_cross_section(
                         int(value.details["universe_size"])
                     )
             if write:
-                store.replace_feature_values(ticker, cutoff, rows)
+                store.replace_feature_values(ticker, cutoff, rows, config_hash)
+        if write:
+            store.delete_xs_rows_outside(cutoff, list(sectors))
     if write:
         store.connection.execute("COMMIT")
     return result

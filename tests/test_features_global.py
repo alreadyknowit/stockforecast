@@ -453,7 +453,10 @@ def test_build_xs_uses_same_date_values_only(
                 second,
                 [
                     {
-                        "grid_date": second.date(), "computed_at": FETCHED_AT, "run_id": "fixture",
+                        # A recomputed base row carries a new computed_at, which is what
+                        # makes the incremental build-xs recompute this as_of.
+                        "grid_date": second.date(), "computed_at": datetime.now(timezone.utc),
+                        "run_id": "fixture",
                         "feature": "ret_4w", "module": "technical", "value": -index,
                         "status": "OK", "reason": None,
                     }
@@ -461,6 +464,7 @@ def test_build_xs_uses_same_date_values_only(
             )
     rerun = runner.invoke(cli.app, ["features", "build-xs", "--modules", "technical"])
     assert rerun.exit_code == 0, rerun.stdout
+    assert "skipped=1 recomputed=1 (base_recomputed=1) new=0" in rerun.stdout
     pd.testing.assert_frame_equal(
         before.reset_index(drop=True), xs_at(first).reset_index(drop=True)
     )

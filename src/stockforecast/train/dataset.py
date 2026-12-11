@@ -23,7 +23,7 @@ from stockforecast.asof import (
     latest_available_time,
     stored_feature_values,
 )
-from stockforecast.calendar_utils import grid_as_of, weekly_grid
+from stockforecast.calendar_utils import grid_as_of, grid_lengths, project_grid
 from stockforecast.features.types import GLOBAL_MODULES, GLOBAL_TICKER, XS_MODULE, FeatureSpec
 from stockforecast.settings import ProjectSettings, TickerConfig
 from stockforecast.store import Store
@@ -307,7 +307,7 @@ def build_dataset(
 ) -> DatasetBuild:
     module_to_group = validate_module_groups(model_config.module_groups, registry)
     groups = feature_groups(registry, module_to_group)
-    grid = weekly_grid(today, settings.warmup_weeks, settings.window_weeks)
+    grid = project_grid(settings, today)
     if not grid:
         raise DatasetError("the configured weekly grid is empty")
     symbols = [item.ticker.upper() for item in tickers]
@@ -364,8 +364,13 @@ def build_dataset(
             "first": grid[0].date.isoformat(),
             "last": grid[-1].date.isoformat(),
             "weeks": len(grid),
-            "warmup_weeks": settings.warmup_weeks,
-            "window_weeks": settings.window_weeks,
+            "mode": getattr(settings, "grid_mode", "rolling"),
+            "grid_start": (
+                start.isoformat() if (start := getattr(settings, "grid_start", None)) else None
+            ),
+            "warmup_weeks": grid_lengths(settings, today)[0],
+            "window_weeks": grid_lengths(settings, today)[1],
+            "evaluation_window_weeks": settings.window_weeks,
             "window_first": next(
                 (week.date.isoformat() for week in grid if week.phase == "window"), None
             ),

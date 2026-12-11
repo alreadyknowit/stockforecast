@@ -4,7 +4,79 @@ Forecast the average price of US stocks 12 weeks ahead.
 
 Install for development with `pip install -e ".[dev]"`. Run `python -m stockforecast version`, `python -m stockforecast config show`, or `python -m stockforecast window` to inspect the package, configuration, or weekly window.
 
-See [AGENTS.md](AGENTS.md) for project rules.
+See [AGENTS.md](AGENTS.md) for project rules. A Turkish guide for everyday use
+(setup, first build, reading a forecast, the weekly schedule) is in
+[docs/KULLANIM.md](docs/KULLANIM.md).
+
+## Architecture
+
+```
+free sources (Yahoo prices, SEC EDGAR, FRED/ALFRED, Philadelphia Fed SPF, Finnhub news)
+  -> DuckDB store: append-only observations (event_time, available_time) + coverage ledger
+  -> as-of layer (asof/): only facts with available_time <= as_of, gaps stay MISSING
+  -> features (features/): per (ticker, grid Friday) values, incremental, never filled
+  -> modeling dataset (train/dataset.py): targets + wide feature matrix, leak-checked
+  -> walk-forward module predictors (train/walk_forward.py), out of sample
+  -> lagged combination (train/combine.py): weights fit only on labels 12 weeks old
+  -> final model (train/final.py, models/model_<ts>/)
+  -> evaluation (evaluate/): baselines, IC, ablation, interval calibration
+  -> predict (infer/): forecast + intervals + integrity + freshness, prediction_log
+  -> refresh (refresh.py): one command for all of the above, weekly via launchd
+```
+
+The weekly grid is every Friday from `grid_start` (configs/settings.yaml) to
+the latest completed Friday (`grid_mode: expanding`); the first `warmup_weeks`
+are warmup, the rest the forecast window. Evaluation uses the last
+`window_weeks` weeks of the window unless `--phase all-window` is given.
+
+### Honesty rules
+
+- **No filling.** A value that cannot be fetched or does not exist is stored
+  as an explicit MISSING record with a reason; features stay NaN with their
+  reason, never interpolated, forward-filled or imputed.
+- **Point in time.** Every fact has `event_time` and `available_time`; a
+  model for date D only reads facts with `available_time <= D` (21:00 UTC on
+  the grid Friday). Observations are never overwritten or deleted by fetchers.
+- **12-week lag.** Targets are 12-week-ahead averages, so a label is only
+  known 12 weeks later; combination weights fit at date T use only labels
+  available at T, and walk-forward predictions never see their own label.
+
+### Commands (one example each)
+
+| Command | Example |
+| --- | --- |
+| version, config, window | `python -m stockforecast window` |
+| store init / info / purge-coverage / mark-news-truncated / purge-observations | `python -m stockforecast store info` |
+| universe check | `python -m stockforecast universe check` |
+| fetch prices / edgar / macro / fed / news | `python -m stockforecast fetch prices --dry-run` |
+| prices weekly, edgar show / filings, macro list / show, spf inspect, fed summary, news summary / show | `python -m stockforecast news summary --tickers AAPL` |
+| report coverage / availability | `python -m stockforecast report coverage --status ERROR` |
+| asof show | `python -m stockforecast asof show AAPL --as-of 2026-06-26` |
+| features list / build / build-xs / show / coverage / explain / leak-check / check-splits / events-show / score-news | `python -m stockforecast features build --plan` |
+| dataset build / summary / show / leak-check | `python -m stockforecast dataset leak-check` |
+| train modules / combine / final | `python -m stockforecast train modules --all` |
+| report modules / combined / eval | `python -m stockforecast report eval --model latest` |
+| models list / show / prune | `python -m stockforecast models prune --keep 3` |
+| predict, predict score | `python -m stockforecast predict AAPL NVDA` |
+| refresh | `python -m stockforecast refresh --predict AAPL,NVDA` |
+
+Every command has `--help`.
+
+### What the evaluation currently shows
+
+From `report eval` on model_20261211_195519 (2026-12-11; 195 tickers, window
+2024-12-20..2026-09-11, 17745 scored rows on 91 grid dates; 12-week labels
+overlap, so the effective sample is far smaller):
+
+- The combined forecast beats no baseline with statistical support. y_total
+  R² vs zero -0.029 (90% CI -0.049..+0.010); y_excess +0.009 (-0.023..+0.044);
+  y_spy +0.023 (-0.152..+0.359).
+- Cross-sectional IC of y_excess: mean 0.004 (90% CI -0.050..+0.081).
+- No module shows a supported contribution; baselines-only beats the full
+  combination slightly on y_total.
+- Intervals are a little narrow: nominal 50/80/90% cover 48/76/86%.
+- Treat forecasts as a pipeline check, not as evidence of skill. `predict`
+  always prints this skill warning.
 
 Observation idempotency uses `observation_id`, a SHA-256 identity of
 `(scope, dataset, key, field, event_time, available_time)`, as the table primary
@@ -488,3 +560,82 @@ python -m stockforecast predict score
   interval covered it, and totals (count, MAE %, coverage vs nominal) next to
   the no-change forecast (base close). Pending predictions are listed with
   the time they become scorable.
+
+## Incremental feature builds
+
+`features build` and `features build-xs` skip a stored (ticker, as_of) unless
+it is affected. Each `feature_values` row stores `computed_at` and
+`config_hash` (sha256 of configs/features.yaml). A row is recomputed when
+
+- `late_data`: an input observation of the ticker, its sector ETF, or any
+  global dataset (benchmarks, FRED/ALFRED, SPF; not `fred_meta`, which is
+  metadata) has `fetched_at > computed_at` and `available_time <= as_of`
+  (late-arriving history, newly fetched vintages);
+- `sentiment`: a FinBERT score of a headline visible at the cutoff was written
+  after `computed_at` (news module);
+- `config`: configs/features.yaml changed (hash differs; rows written before
+  hashes existed count as changed when the file was modified after their
+  `computed_at`, otherwise they are adopted and stamped with the current hash).
+
+A (ticker, as_of) with no stored row, or missing a selected module (a newly
+added ticker or grid week), is `new`. xs rows of an as_of are recomputed when
+any configured ticker's base row for it was computed after its xs rows
+(`base_recomputed`), when the config changed, or when a ticker with xs rows
+left the universe. `--full` recomputes everything; `--plan` prints the counts
+only; every run prints `skipped`, `recomputed` (per reason) and `new`.
+
+## Refresh (`refresh`)
+
+```
+python -m stockforecast refresh [--dry-run] [--skip-fetch] [--no-train] [--predict AAPL,NVDA]
+```
+
+Steps, each timed, stopping at the first failure:
+
+1. `universe check` (any FAIL stops with the failing tickers and the hint to
+   edit configs/tickers.yaml; nothing is edited automatically)
+2. `fetch prices`, `edgar`, `macro`, `fed`, `news` (incremental)
+3. `features score-news`, `features build`, `features build-xs` (incremental)
+4. `dataset build`, `dataset leak-check` (any violation stops)
+5. unless `--no-train`: `train modules --all`, `train combine`,
+   `train final --no-promote` (a new dated folder)
+6. `report eval --model <new model>`
+7. promotion: models/latest.json moves to the new model only if steps 4-6
+   succeeded; otherwise it stays on the previous model and the summary says why
+8. `predict score`, then `predict TICKERS --no-fetch` for `--predict`
+
+- `data/refresh.lock` (pid and start time) prevents concurrent refreshes; a
+  lock whose pid is no longer running is reported and removed.
+- Every run writes `logs/refresh_<UTC ts>.log` (full output) and `.json`
+  (steps, durations, exit status, counts, previous/new/promoted model ids).
+  The exit code is 0 only on full success.
+- The summary shows new labeled weeks since the previous model, dataset and
+  feature rows added, the new and previous model side by side (y_total and
+  y_excess R² vs zero with CIs, IC mean, 90% interval coverage, w_zero), the
+  prediction-log totals and the next scorable dates.
+- `--dry-run` prints every step and what it would fetch (the fetchers'
+  `--dry-run`) or rebuild (`features build --plan`, `build-xs --plan`) and
+  changes nothing.
+- `run_pipeline.sh [log_file] [refresh options]` is a thin wrapper that runs
+  the refresh and tees the output to `pipeline_log_<local ts>.txt`.
+
+## Model retention (`models prune`)
+
+`python -m stockforecast models prune --keep N [--yes]` deletes the oldest
+model folders beyond the newest N, never the one in models/latest.json and
+never a model referenced by prediction_log rows that are not scored yet
+(pending or unscorable). Without `--yes` it only lists what it would delete.
+`refresh` never prunes.
+
+## Weekly schedule (macOS)
+
+```
+bash scripts/install_weekly_refresh.sh [--dry-run]
+bash scripts/uninstall_weekly_refresh.sh [--dry-run]
+```
+
+The installer writes `~/Library/LaunchAgents/com.stockforecast.refresh.plist`
+(StartCalendarInterval: Saturday 10:00 local time; a run missed while the Mac
+slept starts at wake) that runs `run_pipeline.sh`, with stdout/stderr in
+`logs/launchd_refresh.out.log` and `.err.log`, and loads it with `launchctl
+bootstrap`. Check it with `launchctl list | grep stockforecast`.

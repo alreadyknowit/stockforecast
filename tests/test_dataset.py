@@ -296,6 +296,7 @@ def _settings() -> ProjectSettings:
         data_dir=Path("unused"),
         models_dir=Path("unused"),
         lag_weeks_for_weight_learning=0,
+        grid_mode="rolling",
     )
 
 

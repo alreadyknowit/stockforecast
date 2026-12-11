@@ -23,9 +23,10 @@ from stockforecast.asof.report import (
 from stockforecast.calendar_utils import (
     gradeable_until,
     grid_as_of,
+    grid_lengths,
     grid_trading_date,
     last_complete_friday,
-    weekly_grid,
+    project_grid,
 )
 from stockforecast.features.build import (
     BUILD_MODULES,
@@ -35,6 +36,12 @@ from stockforecast.features.build import (
 )
 from stockforecast.features.events import parse_filings
 from stockforecast.features.fundamental import compute_fundamentals
+from stockforecast.features.incremental import (
+    feature_config_hash,
+    feature_config_mtime,
+    plan_cross_section,
+    plan_feature_build,
+)
 from stockforecast.features.macro import fred_series_titles
 from stockforecast.features.registry import feature_registry, load_feature_config
 from stockforecast.features.sentiment import FinbertScorer, score_news
@@ -168,13 +175,10 @@ def window(
     """Print the configured warmup and forecast window dates."""
     resolved = load_settings()
     reference_date = today or date.today()
-    grid = weekly_grid(
-        reference_date,
-        warmup_weeks=resolved.settings.warmup_weeks,
-        window_weeks=resolved.settings.window_weeks,
-    )
-    first_window_index = resolved.settings.warmup_weeks
+    grid = project_grid(resolved.settings, reference_date)
+    first_window_index = grid_lengths(resolved.settings, reference_date)[0]
     rows = [
+        ("Grid mode", resolved.settings.grid_mode),
         ("First grid date", grid[0].date if grid else None),
         (
             "Last warmup date",
@@ -254,7 +258,7 @@ def fetch_prices_command(
 ) -> None:
     """Fetch uncovered daily prices for stocks, sector ETFs, and benchmarks."""
     config = load_settings()
-    grid_length = weeks_back or (config.settings.warmup_weeks + config.settings.window_weeks)
+    grid_length = weeks_back or sum(grid_lengths(config.settings, date.today()))
     if grid_length <= 0:
         raise typer.BadParameter("configured weekly grid must contain at least one week")
     selected_tickers = (
@@ -353,8 +357,7 @@ def fetch_macro_command(
     today = fred_today()  # FRED's date (America/Chicago), never the local date
     start, end = macro_range(
         today,
-        config.settings.warmup_weeks,
-        config.settings.window_weeks,
+        *grid_lengths(config.settings, today),
         config.settings.macro_history_days_before_grid,
     )
     data_dir = Path(config.settings.data_dir)
@@ -508,8 +511,7 @@ def fetch_fed_command(
     today = date.today()
     start, end = macro_range(
         today,
-        config.settings.warmup_weeks,
-        config.settings.window_weeks,
+        *grid_lengths(config.settings, today),
         config.settings.macro_history_days_before_grid,
     )
     data_dir = Path(config.settings.data_dir)
@@ -651,11 +653,7 @@ def _edgar_tickers(tickers: str | None, configured: list[object]) -> list[str]:
 
 def _edgar_range(config: object) -> tuple[date, date]:
     today = date.today()
-    grid = weekly_grid(
-        today,
-        warmup_weeks=config.settings.warmup_weeks,
-        window_weeks=config.settings.window_weeks,
-    )
+    grid = project_grid(config.settings, today)
     first_grid_date = grid[0].date if grid else last_complete_friday(today)
     start = first_grid_date - timedelta(days=config.settings.edgar_history_days_before_grid)
     return start, today
@@ -708,10 +706,10 @@ def _news_tickers(tickers: str | None, configured: list[object]) -> list[str]:
 
 
 def _news_range(config: object) -> tuple[date, date]:
+    today = date.today()
     return news_wanted_range(
-        date.today(),
-        config.settings.warmup_weeks,
-        config.settings.window_weeks,
+        today,
+        *grid_lengths(config.settings, today),
         config.settings.news_lookback_days_before_grid,
     )
 
@@ -1041,11 +1039,7 @@ def prices_weekly(
     """Print weekly price rows mapped to real SPY trading dates."""
     config = load_settings()
     reference_date = today or date.today()
-    grid = weekly_grid(
-        reference_date,
-        warmup_weeks=config.settings.warmup_weeks,
-        window_weeks=config.settings.window_weeks,
-    )
+    grid = project_grid(config.settings, reference_date)
     if not grid:
         typer.echo("The configured weekly grid is empty.")
         return
@@ -1327,8 +1321,7 @@ def report_availability(
     sector_key = ticker_config.sector_etf if ticker_config else None
     grid = default_availability_grid(
         date.today(),
-        config.settings.warmup_weeks,
-        config.settings.window_weeks,
+        *grid_lengths(config.settings, date.today()),
         step_weeks,
     )
     with Store(data_dir, read_only=True) as store:
@@ -1474,12 +1467,22 @@ def features_build(
         "--phase",
         help="Grid weeks to build: all (warmup + window, default) or window.",
     ),
+    full: bool = typer.Option(False, "--full", help="Recompute every row (no skipping)."),
+    plan_only: bool = typer.Option(
+        False, "--plan", help="Only print what an incremental build would compute."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
-    """Build and persist feature values on the configured weekly grid.
+    """Build and persist feature values on the configured weekly grid (incremental).
 
     By default the full grid (warmup + window weeks) is built, as the modeling
     dataset needs; ``--phase window`` builds only the forecast window.
+
+    Stored (ticker, as_of) rows are skipped unless affected: a selected module is
+    missing (new), configs/features.yaml changed since computed_at (config), or an
+    input observation of the ticker, its sector ETF or a global dataset arrived
+    after computed_at with available_time <= as_of (late_data; FinBERT scores:
+    sentiment). ``--full`` recomputes everything.
 
     Global modules (macro, fed, market) are computed once per as_of and stored
     under ticker '*'; per-ticker modules are computed for each selected ticker.
@@ -1500,16 +1503,15 @@ def features_build(
     else:
         if phase not in {"all", "window"}:
             raise typer.BadParameter("--phase must be all or window", param_hint="--phase")
-        warmup = resolved.settings.warmup_weeks if phase == "all" else 0
-        weeks = weekly_grid(
-            date.today(),
-            warmup_weeks=warmup,
-            window_weeks=resolved.settings.window_weeks,
-        )
+        weeks = project_grid(resolved.settings, date.today())
+        if phase == "window":
+            weeks = [item for item in weeks if item.phase == "window"]
         grid = [(item.date, grid_as_of(item.date)) for item in weeks]
     data_dir = Path(resolved.settings.data_dir)
-    if dry_run and not (data_dir / "store.duckdb").is_file():
+    read_only = dry_run or plan_only
+    if read_only and not (data_dir / "store.duckdb").is_file():
         raise typer.BadParameter(f"no stored data found at {data_dir / 'store.duckdb'}")
+    config_hash = feature_config_hash()
 
     ok_counts: Counter[str] = Counter()
     missing_counts: Counter[str] = Counter()
@@ -1518,12 +1520,42 @@ def features_build(
     def count(label: str, rows: list[dict[str, object]]) -> None:
         _count_rows(label, rows, ok_counts, missing_counts, reasons)
 
-    open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
+    open_store = Store(data_dir, read_only=True) if read_only else Store(data_dir)
     with open_store as store:
+        plan = plan_feature_build(
+            store,
+            selected_tickers,
+            grid,
+            selected_modules,
+            config_hash,
+            feature_config_mtime(),
+            full=full,
+            news_revision=str(load_feature_config()["news"]["model_revision"]),
+        )
+        typer.echo(
+            f"Grid dates: {len(grid)}; tickers: {len(selected_tickers)}; "
+            f"(label, as_of) rows to compute: {plan.rows_to_compute}"
+        )
+        typer.echo(plan.summary_line())
+        if plan_only:
+            for label, counts in sorted(plan.by_label.items()):
+                busy = {k: v for k, v in counts.items() if k != "skipped"}
+                if busy:
+                    typer.echo(
+                        f"  {label}: " + ", ".join(f"{k}={v}" for k, v in sorted(busy.items()))
+                    )
+            typer.echo("Plan only: nothing was computed or written.")
+            return
         run_id = "dry-run" if dry_run else store.begin_run("features build")
         service = FeatureService(store)
         if global_modules and not service.spf_mapping.usable and "fed" in global_modules:
             typer.echo(f"NOTE: {service.spf_mapping.skip_reason}")
+        labels_total = len(plan.work)
+        progress = ProgressPrinter(max(labels_total, 1), "rows", typer.echo)
+
+        def label_done(label: str) -> None:
+            progress(label, ok_counts[label] + missing_counts[label])
+
         row_count = build_feature_values(
             store,
             service,
@@ -1533,16 +1565,32 @@ def features_build(
             run_id,
             write=not dry_run,
             on_rows=count,
+            plan=plan.work,
+            config_hash=config_hash,
+            on_label=label_done,
         )
         if not dry_run:
-            store.end_run(run_id, f"feature_rows={row_count}")
+            adopted = sum(
+                store.stamp_feature_config_hash(
+                    [(ticker, as_of) for as_of in as_ofs], selected_modules, config_hash
+                )
+                for ticker, as_ofs in plan.adopt.items()
+            )
+            if adopted:
+                typer.echo(
+                    f"Stamped the current features.yaml hash on {adopted} hash-less stored "
+                    "rows computed after the config's last change."
+                )
+            store.end_run(run_id, f"feature_rows={row_count}; {plan.summary_line()}")
 
     typer.echo(
-        f"Grid dates: {len(grid)}; tickers: {len(selected_tickers)}; "
-        f"modules: {','.join(sorted(selected_modules))}; rows: {row_count}"
+        f"Modules: {','.join(sorted(selected_modules))}; rows computed: {row_count}"
     )
-    labels = (["GLOBAL"] if global_modules else []) + [
-        item.ticker.upper() for item in selected_tickers
+    labels = [
+        label
+        for label in (["GLOBAL"] if global_modules else [])
+        + [item.ticker.upper() for item in selected_tickers]
+        if label in plan.work
     ]
     _print_counts(labels, ok_counts, missing_counts, reasons)
     if dry_run:
@@ -1558,9 +1606,19 @@ def features_build_xs(
         "--modules",
         help="Base modules whose xs-flagged features are ranked (technical,fundamental,valuation).",
     ),
+    full: bool = typer.Option(False, "--full", help="Recompute every as_of (no skipping)."),
+    plan_only: bool = typer.Option(
+        False, "--plan", help="Only print which as_of dates would be computed."
+    ),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ) -> None:
-    """Build cross-sectional ranks and sector differences from stored same-date values."""
+    """Build cross-sectional ranks and sector differences from stored same-date values.
+
+    Incremental: an as_of is recomputed only when it has no xs rows yet (new), a
+    configured ticker's base row for it was computed after its xs rows
+    (base_recomputed), configs/features.yaml changed (config), or a ticker with xs
+    rows left the universe (universe). ``--full`` recomputes every as_of.
+    """
     resolved = load_settings()
     base_modules = _feature_modules(modules, set(XS_BASE_MODULES))
     data_dir = _store_dir_or_fail(resolved)
@@ -1573,20 +1631,54 @@ def features_build_xs(
     def count(label: str, rows: list[dict[str, object]]) -> None:
         _count_rows(label, rows, ok_counts, missing_counts, reasons)
 
-    open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
+    config_hash = feature_config_hash()
+    read_only = dry_run or plan_only
+    open_store = Store(data_dir, read_only=True) if read_only else Store(data_dir)
     with open_store as store:
         service = FeatureService(store)
+        xs_modules = {
+            store_module
+            for store_module in base_modules
+            if any(
+                spec.module == XS_MODULE and spec.base_feature
+                and service.registry[spec.base_feature].module == store_module
+                for spec in service.registry.values()
+            )
+        }
+        plan = plan_cross_section(
+            store, list(sectors), xs_modules, config_hash, feature_config_mtime(), full=full
+        )
+        typer.echo(plan.summary_line())
+        if plan_only:
+            if plan.as_ofs:
+                shown = ", ".join(f"{item:%Y-%m-%d}" for item in plan.as_ofs[-8:])
+                more = "" if len(plan.as_ofs) <= 8 else f" (last 8 of {len(plan.as_ofs)})"
+                typer.echo(f"  as_of dates to compute: {shown}{more}")
+            typer.echo("Plan only: nothing was computed or written.")
+            return
+        if not plan.as_ofs:
+            if not plan.adopt:
+                typer.echo("Nothing to rebuild: every stored as_of has current xs rows.")
         run_id = "dry-run" if dry_run else store.begin_run("features build-xs")
         result = build_cross_section(
-            store, service, sectors, base_modules, run_id, write=not dry_run, on_rows=count
+            store, service, sectors, base_modules, run_id, write=not dry_run, on_rows=count,
+            as_ofs=[item.replace(tzinfo=timezone.utc) for item in plan.as_ofs],
+            config_hash=config_hash,
         )
+        if not dry_run and plan.adopt:
+            store.stamp_feature_config_hash(
+                [(ticker, as_of) for as_of in plan.adopt for ticker in sectors],
+                {XS_MODULE},
+                config_hash,
+            )
         if result is None:
             if not dry_run:
-                store.end_run(run_id, "xs_rows=0 (no stored base feature values)")
-            typer.echo("No stored base feature values; run `features build` first.")
+                store.end_run(run_id, f"xs_rows=0; {plan.summary_line()}")
+            if plan.as_ofs or not plan.skipped:
+                typer.echo("No stored base feature values; run `features build` first.")
             return
         if not dry_run:
-            store.end_run(run_id, f"xs_rows={result.row_count}")
+            store.end_run(run_id, f"xs_rows={result.row_count}; {plan.summary_line()}")
     universe = result.universe
     typer.echo(
         f"As-of dates: {result.as_of_dates}; tickers: {result.tickers}; "
@@ -2507,18 +2599,33 @@ def _reason_kind(reason: str) -> str:
     return reason
 
 
+EVAL_PHASE_HELP = (
+    "window (default: the last window_weeks weeks of the window), all-window, warmup or all."
+)
+
+
+def _evaluation_frame(frame: pd.DataFrame, phase: str, resolved: object) -> (
+    tuple[pd.DataFrame, str, str]
+):
+    from stockforecast.evaluate.module_report import EVAL_PHASES, evaluation_frame
+
+    if phase not in EVAL_PHASES:
+        raise typer.BadParameter(f"--phase must be one of {', '.join(EVAL_PHASES)}")
+    return evaluation_frame(frame, phase, resolved.settings.window_weeks)
+
+
 @report_app.command("modules")
 def report_modules(
-    phase: str = typer.Option("window", "--phase", help="window (default), warmup or all."),
+    phase: str = typer.Option("window", "--phase", help=EVAL_PHASE_HELP),
 ) -> None:
     """Out-of-sample error per module and baseline (label-OK rows of the chosen phase)."""
-    from stockforecast.evaluate.module_report import PHASES, build_module_report, format_table
+    from stockforecast.evaluate.module_report import build_module_report, format_table
 
-    if phase not in PHASES:
-        raise typer.BadParameter(f"--phase must be one of {', '.join(PHASES)}")
     resolved = load_settings()
     data_dir = _store_dir_or_fail(resolved)
     loaded = _load_dataset_or_fail(data_dir)
+    frame, phase, note = _evaluation_frame(loaded.frame, phase, resolved)
+    typer.echo(f"Evaluation phase {note}")
     with Store(data_dir, read_only=True) as store:
         predictions = store.read_module_predictions()
     if predictions.empty:
@@ -2530,7 +2637,7 @@ def report_modules(
     horizon = int(loaded.manifest["horizon_weeks"])
     report = build_module_report(
         predictions,
-        loaded.frame,
+        frame,
         phase,
         horizon,
         min_universe,
@@ -2687,20 +2794,19 @@ def train_combine() -> None:
 
 @report_app.command("combined")
 def report_combined(
-    phase: str = typer.Option("window", "--phase", help="window (default), warmup or all."),
+    phase: str = typer.Option("window", "--phase", help=EVAL_PHASE_HELP),
 ) -> None:
     """Combined forecast next to every module and baseline, plus the weight history."""
     from stockforecast.evaluate.combined_report import (
         build_combined_report,
         render_combined_report,
     )
-    from stockforecast.evaluate.module_report import PHASES
 
-    if phase not in PHASES:
-        raise typer.BadParameter(f"--phase must be one of {', '.join(PHASES)}")
     resolved = load_settings()
     data_dir = _store_dir_or_fail(resolved)
     loaded = _load_dataset_or_fail(data_dir)
+    frame, phase, note = _evaluation_frame(loaded.frame, phase, resolved)
+    typer.echo(f"Evaluation phase {note}")
     model_config = load_model_config()
     predictions, weights, combined = _read_derived(data_dir)
     if combined.empty or weights.empty:
@@ -2714,7 +2820,7 @@ def report_combined(
         predictions,
         combined,
         weights,
-        loaded.frame,
+        frame,
         phase,
         int(loaded.manifest["horizon_weeks"]),
         int(load_feature_config()["xs"]["min_universe"]),
@@ -2731,7 +2837,11 @@ def report_combined(
 
 
 @train_app.command("final")
-def train_final_command() -> None:
+def train_final_command(
+    no_promote: bool = typer.Option(
+        False, "--no-promote", help="Save the model but leave models/latest.json unchanged."
+    ),
+) -> None:
     """Train every predictor on all labeled rows and save a dated model folder."""
     from stockforecast.evaluate.combined_report import (
         build_combined_report,
@@ -2829,7 +2939,9 @@ def train_final_command() -> None:
     features = features_payload(predictors)
     name = model_id(created_at)
     card = render_card(name, info, weights_payload(fits), features, residuals, report_lines)
-    path = save_model(MODELS_DIR, created_at, model, features, info, residuals, card)
+    path = save_model(
+        MODELS_DIR, created_at, model, features, info, residuals, card, promote=not no_promote
+    )
 
     last_rows = frame.loc[frame["grid_date"] >= fits[PART_EXCESS].fit_date]
     before = model.predict(last_rows, build_id)
@@ -2870,7 +2982,10 @@ def train_final_command() -> None:
     typer.echo("  " + ", ".join(sorted(item.name for item in path.iterdir())))
     stems = sorted(item.stem for item in (path / "predictors").iterdir())
     typer.echo(f"  predictors: {', '.join(stems)}")
-    typer.echo(f"models/latest.json -> {path.name}")
+    if no_promote:
+        typer.echo(f"models/latest.json unchanged (--no-promote); new model {path.name}")
+    else:
+        typer.echo(f"models/latest.json -> {path.name}")
 
 
 models_app = typer.Typer(help="List and show saved final models.", no_args_is_help=True)
@@ -2895,6 +3010,79 @@ def models_list() -> None:
             f"dataset {row['dataset_build_id']}  label_until {row['label_until']}  weights fit "
             f"{row['weights_fit_grid_date']} {row['weights_status']}{missing}"
         )
+
+
+def _unscored_log_models() -> dict[str, str]:
+    """Model ids referenced by prediction_log rows that are not scored yet."""
+    from stockforecast.infer.predict import score_log
+    from stockforecast.train.dataset import price_context
+
+    resolved = load_settings()
+    data_dir = Path(resolved.settings.data_dir)
+    if not (data_dir / "store.duckdb").is_file():
+        return {}
+    with Store(data_dir, read_only=True) as store:
+        if not store._has_table("prediction_log"):  # noqa: SLF001
+            return {}
+        log = store.read_prediction_log()
+        if log.empty:
+            return {}
+        try:
+            context = price_context(store)
+        except DatasetError:
+            # Without a price calendar nothing can be scored: protect every logged model.
+            return {
+                str(model): "referenced by prediction_log (prices unreadable)"
+                for model in log["model_id"].unique()
+            }
+        result = score_log(store, log, context)
+    counts = Counter()
+    for frame in (result.pending, result.unscorable):
+        if not frame.empty:
+            counts.update(str(model) for model in frame["model_id"])
+    return {
+        model: f"referenced by {count} unscored prediction_log row(s)"
+        for model, count in counts.items()
+    }
+
+
+@models_app.command("prune")
+def models_prune(
+    keep: int = typer.Option(..., "--keep", min=0, help="Keep the newest N model folders."),
+    yes: bool = typer.Option(False, "--yes", help="Really delete (default: only list)."),
+) -> None:
+    """Delete model folders beyond the newest N (never latest.json's model, never a model
+    referenced by prediction_log rows that are not scored yet). Lists only without --yes."""
+    from stockforecast.models.registry import (
+        MODELS_DIR,
+        ModelRegistryError,
+        delete_models,
+        latest_model_id,
+        prune_plan,
+    )
+
+    protected = _unscored_log_models()
+    latest = latest_model_id(MODELS_DIR)
+    if latest:
+        protected[latest] = "models/latest.json"
+    try:
+        delete, kept = prune_plan(MODELS_DIR, keep, protected)
+    except ModelRegistryError as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    typer.echo(f"Model folders under {MODELS_DIR}: {len(delete) + len(kept)}; keep newest {keep}")
+    for name, reason in kept.items():
+        typer.echo(f"  keep    {name}  ({reason})")
+    for name in delete:
+        typer.echo(f"  {'delete' if yes else 'WOULD delete'}  {name}")
+    if not delete:
+        typer.echo("Nothing to delete.")
+        return
+    if not yes:
+        typer.echo(f"Dry listing only: rerun with --yes to delete {len(delete)} folder(s).")
+        return
+    deleted = delete_models(MODELS_DIR, delete, protected)
+    typer.echo(f"Deleted {len(deleted)} model folder(s).")
 
 
 # --------------------------------------------------------------------------- evaluation
@@ -2947,6 +3135,9 @@ def report_eval(
     model: str | None = typer.Option(
         None, "--model", help="Model id or 'latest': also copy report.md there as eval.md."
     ),
+    phase: str = typer.Option(
+        "window", "--phase", help="window (default: the last window_weeks weeks) or all-window."
+    ),
 ) -> None:
     """Out-of-sample evaluation: baselines, cross-sectional skill, ablation, calibration."""
     from stockforecast.evaluate.eval_report import (
@@ -2972,9 +3163,12 @@ def report_eval(
         except ModelRegistryError as error:
             typer.echo(f"ERROR: {error}", err=True)
             raise typer.Exit(1) from error
+    if phase not in ("window", "all-window"):
+        raise typer.BadParameter("--phase must be window or all-window")
     resolved = load_settings()
     data_dir = _store_dir_or_fail(resolved)
     loaded = _load_dataset_or_fail(data_dir)
+    eval_frame, _, phase_note = _evaluation_frame(loaded.frame, phase, resolved)
     model_config = load_model_config()
     predictions, _, combined = _read_derived(data_dir)
     if combined.empty or predictions.empty:
@@ -2984,10 +3178,11 @@ def report_eval(
         )
         raise typer.Exit(1)
     build_id = loaded.paths["dataset"].stem
-    raw_prices = _realized_raw_prices(data_dir, scored_rows(combined, loaded.frame))
+    raw_prices = _realized_raw_prices(data_dir, scored_rows(combined, eval_frame))
+    typer.echo(f"Evaluation phase {phase_note}")
     try:
         report = build_eval_report(
-            loaded.frame,
+            eval_frame,
             predictions,
             combined,
             model_config,
@@ -3008,6 +3203,7 @@ def report_eval(
     header = [
         f"- Created at: {created_at.isoformat()}",
         f"- Dataset: {loaded.paths['dataset'].name}",
+        f"- Evaluation phase: {phase_note}",
         f"- Model: {model_path.name if model_path else 'none (store tables only)'}",
         "",
     ]
@@ -3083,7 +3279,7 @@ def universe_check(
     email = _require_edgar_email(config)
     entries = load_universe(tickers_file)
     today = date.today()
-    grid = weekly_grid(today, config.settings.warmup_weeks, config.settings.window_weeks)
+    grid = project_grid(config.settings, today)
     first_grid_date = grid[0].date if grid else last_complete_friday(today)
     min_sector_size = int(load_feature_config()["xs"]["min_sector_size"])
     typer.echo(
@@ -3179,7 +3375,7 @@ def _predict_fetch(resolved: object, specs: list[object]) -> None:
 
         def prices() -> None:
             start, end = _price_range(
-                date.today(), settings.warmup_weeks + settings.window_weeks,
+                date.today(), sum(grid_lengths(settings, date.today())),
                 settings.price_buffer_days,
             )
             if end < start:
@@ -3232,7 +3428,7 @@ def _predict_fetch(resolved: object, specs: list[object]) -> None:
                 typer.echo("  skipped: FRED_API_KEY is not set")
                 return
             start, end = macro_range(
-                fred_today(), settings.warmup_weeks, settings.window_weeks,
+                fred_today(), *grid_lengths(settings, fred_today()),
                 settings.macro_history_days_before_grid,
             )
             client = FredClient(key, max_requests_per_second=settings.fred_max_requests_per_second)
@@ -3251,7 +3447,7 @@ def _predict_fetch(resolved: object, specs: list[object]) -> None:
                 typer.echo("  skipped: SEC_USER_AGENT_EMAIL is not set")
                 return
             start, end = macro_range(
-                date.today(), settings.warmup_weeks, settings.window_weeks,
+                date.today(), *grid_lengths(settings, date.today()),
                 settings.macro_history_days_before_grid,
             )
             summary = fetch_spf(store, start, end, SPFClient(email), data_dir / "cache")
@@ -3571,3 +3767,56 @@ def predict_command(
         refused = refused or forecast.status == "REFUSED"
     if refused:
         raise typer.Exit(1)
+
+
+# --------------------------------------------------------------------------- refresh
+
+
+@app.command("refresh")
+def refresh_cli(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Print the steps and what each would fetch or rebuild."
+    ),
+    skip_fetch: bool = typer.Option(False, "--skip-fetch", help="Skip step 2 (fetch)."),
+    no_train: bool = typer.Option(
+        False, "--no-train", help="Skip training, evaluation and promotion (steps 5-7)."
+    ),
+    predict: str | None = typer.Option(
+        None, "--predict", help="Comma-separated tickers to forecast with the promoted model."
+    ),
+) -> None:
+    """Update data, features, dataset, models, evaluation and the prediction log.
+
+    Steps: universe check; fetch prices/edgar/macro/fed/news; features score-news,
+    build, build-xs (incremental); dataset build + leak-check; train modules/combine/
+    final; report eval; promotion of models/latest.json; predict score (+ --predict).
+    Stops at the first failure; exit code 0 only on full success. Logs go to
+    logs/refresh_<UTC ts>.log and .json; data/refresh.lock prevents concurrent runs.
+    """
+    from stockforecast.models.registry import MODELS_DIR
+    from stockforecast.refresh import (
+        RefreshContext,
+        RefreshOptions,
+        refresh_command,
+        summary_lines,
+    )
+
+    resolved = load_settings()
+    data_dir = Path(resolved.settings.data_dir)
+    if not data_dir.is_absolute():
+        data_dir = PROJECT_ROOT / data_dir
+    tickers = tuple(
+        item.strip().upper() for item in (predict or "").split(",") if item.strip()
+    )
+    options = RefreshOptions(
+        dry_run=dry_run, skip_fetch=skip_fetch, no_train=no_train, predict=tickers
+    )
+    context = RefreshContext(
+        echo=typer.echo,
+        models_dir=MODELS_DIR,
+        data_dir=data_dir,
+        summarize=lambda result: summary_lines(result, MODELS_DIR, data_dir),
+    )
+    code = refresh_command(options, context)
+    if code:
+        raise typer.Exit(code)

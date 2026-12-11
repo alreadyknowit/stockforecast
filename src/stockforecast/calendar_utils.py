@@ -49,6 +49,34 @@ def weekly_grid(today: date, warmup_weeks: int, window_weeks: int) -> list[GridW
     ]
 
 
+def grid_lengths(settings: object, today: date) -> tuple[int, int]:
+    """(warmup weeks, window weeks) of the configured grid on ``today``.
+
+    rolling (or settings without ``grid_mode``): the configured warmup_weeks and
+    window_weeks. expanding: every Friday from ``grid_start`` to the latest
+    completed Friday; the first warmup_weeks are warmup, the rest window.
+    """
+    mode = getattr(settings, "grid_mode", "rolling")
+    warmup = int(settings.warmup_weeks)
+    if mode == "rolling":
+        return warmup, int(settings.window_weeks)
+    if mode != "expanding":
+        raise ValueError(f"unknown grid_mode {mode!r}")
+    start = settings.grid_start
+    if start is None:
+        raise ValueError("grid_mode expanding needs grid_start")
+    last_friday = last_complete_friday(today)
+    total = (last_friday - start).days // 7 + 1 if last_friday >= start else 0
+    first = min(warmup, total)
+    return first, total - first
+
+
+def project_grid(settings: object, today: date) -> list[GridWeek]:
+    """The configured weekly grid (``grid_mode``) on ``today``."""
+    warmup, window = grid_lengths(settings, today)
+    return weekly_grid(today, warmup, window)
+
+
 def gradeable_until(today: date, horizon_weeks: int) -> date:
     """Return the latest Friday with a target date no later than the last complete Friday."""
     if horizon_weeks < 0:

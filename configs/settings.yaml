@@ -18,3 +18,9 @@ news_max_history_days: 400
 # Finnhub per-request item maximum (from the stored one-day counts: max 250).
 # A one-day window returning this many items is recorded TRUNCATED.
 news_per_request_cap: 250
+# Weekly grid. expanding (default): every Friday from grid_start to the latest
+# completed Friday; the first warmup_weeks are warmup, the rest window, so no
+# labeled week ever drops out. rolling: the last warmup_weeks + window_weeks
+# Fridays. Evaluation uses the last window_weeks weeks of the window by default.
+grid_mode: expanding
+grid_start: 2023-10-27

@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS feature_values (
     reason VARCHAR,
     computed_at TIMESTAMP NOT NULL,
     run_id VARCHAR NOT NULL,
+    config_hash VARCHAR,
     PRIMARY KEY (ticker, as_of, feature)
 );
 
@@ -323,6 +324,11 @@ class Store:
         if "observation_id" not in columns:
             self._migrate_observations()
         self._migrate_coverage_statuses()
+        # Incremental feature builds compare each row's configs/features.yaml hash.
+        # Rows written before this column existed keep NULL (unknown config).
+        self.connection.execute(
+            "ALTER TABLE feature_values ADD COLUMN IF NOT EXISTS config_hash VARCHAR"
+        )
         self.connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS observations_natural_key "
             "ON observations (scope, dataset, key, field, event_time, available_time)"
@@ -927,8 +933,13 @@ class Store:
         ticker: str,
         as_of: datetime,
         rows: list[dict[str, Any]],
+        config_hash: str | None = None,
     ) -> int:
-        """Replace derived values for the selected ticker and cutoff."""
+        """Replace derived values for the selected ticker and cutoff.
+
+        ``config_hash`` (configs/features.yaml hash) is stored with every row unless a
+        row carries its own ``config_hash``.
+        """
         if not rows:
             return 0
         cutoff = _as_utc_naive(as_of, "as_of")
@@ -961,10 +972,87 @@ class Store:
                     row.get("reason"),
                     _as_utc_naive(row["computed_at"], "computed_at"),
                     str(row["run_id"]),
+                    row.get("config_hash", config_hash),
                 )
             )
         self._insert_frame("feature_values", prepared)
         return len(prepared)
+
+    def _feature_hash_column(self) -> bool:
+        return any(
+            row[1] == "config_hash"
+            for row in self.connection.execute("PRAGMA table_info('feature_values')").fetchall()
+        )
+
+    def feature_row_summary(self, modules: Iterable[str]) -> pd.DataFrame:
+        """One row per stored (ticker, as_of) of the given modules: earliest and latest
+        computed_at, the modules present, the distinct non-NULL config hashes, and the
+        number of rows without a hash (written before hashes were stored)."""
+        names = sorted(set(modules))
+        if not names:
+            return pd.DataFrame(
+                columns=["ticker", "as_of", "computed_at", "computed_max", "modules", "hashes",
+                         "legacy_rows"]
+            )
+        placeholders = ", ".join("?" for _ in names)
+        hash_parts = (
+            "list(DISTINCT config_hash) FILTER (WHERE config_hash IS NOT NULL) AS hashes, "
+            "COUNT(*) - COUNT(config_hash) AS legacy_rows"
+            if self._feature_hash_column()
+            else "[]::VARCHAR[] AS hashes, COUNT(*) AS legacy_rows"
+        )
+        return self.connection.execute(
+            "SELECT ticker, as_of, MIN(computed_at) AS computed_at, "
+            "MAX(computed_at) AS computed_max, list(DISTINCT module) AS modules, "
+            f"{hash_parts} FROM feature_values WHERE module IN ({placeholders}) "
+            "GROUP BY ticker, as_of",
+            names,
+        ).fetchdf()
+
+    def stamp_feature_config_hash(
+        self, pairs: list[tuple[str, datetime]], modules: Iterable[str], config_hash: str
+    ) -> int:
+        """Set ``config_hash`` on hash-less rows of (ticker, as_of) pairs and modules."""
+        names = sorted(set(modules))
+        if not pairs or not names:
+            return 0
+        frame = pd.DataFrame(
+            {
+                "ticker": [ticker.upper() for ticker, _ in pairs],
+                "as_of": [_as_utc_naive(as_of, "as_of") for _, as_of in pairs],
+            }
+        )
+        placeholders = ", ".join("?" for _ in names)
+        self.connection.register("_stamp_pairs", frame)
+        try:
+            updated = self.connection.execute(
+                "UPDATE feature_values SET config_hash = ? FROM _stamp_pairs p "
+                "WHERE feature_values.config_hash IS NULL AND feature_values.ticker = p.ticker "
+                f"AND feature_values.as_of = p.as_of AND feature_values.module IN ({placeholders})",
+                [config_hash, *names],
+            ).fetchone()
+        finally:
+            self.connection.unregister("_stamp_pairs")
+        return int(updated[0]) if updated else 0
+
+    def delete_xs_rows_outside(self, as_of: datetime, tickers: list[str]) -> int:
+        """Remove derived xs rows at ``as_of`` of tickers not in ``tickers`` (left the universe)."""
+        cutoff = _as_utc_naive(as_of, "as_of")
+        names = sorted({ticker.upper() for ticker in tickers})
+        if not names:
+            return 0
+        placeholders = ", ".join("?" for _ in names)
+        condition = (
+            f"module = 'xs' AND as_of = ? AND ticker NOT IN ({placeholders})"
+        )
+        count = self.connection.execute(
+            f"SELECT COUNT(*) FROM feature_values WHERE {condition}", [cutoff, *names]
+        ).fetchone()[0]
+        if count:
+            self.connection.execute(
+                f"DELETE FROM feature_values WHERE {condition}", [cutoff, *names]
+            )
+        return int(count)
 
     def read_feature_values(
         self,

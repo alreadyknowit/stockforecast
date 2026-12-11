@@ -927,8 +927,22 @@ def build_eval_report(
             "ci_level": level,
             "skill": skill_summary(accuracy, comparisons),
             "coverage": coverage_summary(calibration_tables["calibration_coverage"], cfg),
+            "ic": ic_summary(ic),
         },
     )
+
+
+def ic_summary(ic: pd.DataFrame) -> dict[str, Any]:
+    """Mean cross-sectional IC of the combined y_excess forecast, with its CI."""
+    if ic.empty or COMBINED not in set(ic["model"]):
+        return {"dates": 0, "mean": None, "ci_low": None, "ci_high": None}
+    row = ic.loc[ic["model"] == COMBINED].iloc[0]
+    return {
+        "dates": int(row["IC_dates"]),
+        "mean": _num(row["IC_mean"]),
+        "ci_low": _num(row.get("ci_low")),
+        "ci_high": _num(row.get("ci_high")),
+    }
 
 
 def _num(value: Any) -> float | None:

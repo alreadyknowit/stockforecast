@@ -10,7 +10,8 @@ def test_settings_load_and_mask_secrets(tmp_path: Path, monkeypatch) -> None:
     config_dir.mkdir()
     (config_dir / "settings.yaml").write_text(
         "window_weeks: 104\nwarmup_weeks: 60\nhorizon_weeks: 12\n"
-        "data_dir: data\nmodels_dir: models\nlag_weeks_for_weight_learning: 12\n",
+        "data_dir: data\nmodels_dir: models\nlag_weeks_for_weight_learning: 12\n"
+        "grid_start: 2023-10-27\n",
         encoding="utf-8",
     )
     (config_dir / "tickers.yaml").write_text(
