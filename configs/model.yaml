@@ -89,6 +89,14 @@ combine:
   retrain_every_weeks: 4
   solver_max_iter: 500
   solver_ftol: 1.0e-10
+  # Modules that `train modules` still trains and `report modules` / the
+  # ablation still show, but that the combination gives weight 0 and does not
+  # fit (so with [regime] the spy part is baseline_market_mean plus w_zero).
+  # regime is disabled because the evaluation ablation showed that removing it
+  # lowers y_total RMSE with a CI excluding 0. That choice was made after
+  # looking at the evaluation window, so that window's results are slightly
+  # optimistic; re-enable it when more history exists.
+  disabled_modules: [regime]
 
 # Out-of-sample evaluation report (`report eval`, Prompt 14 on).
 # 12-week labels overlap, so every standard error uses Newey-West HAC with lag

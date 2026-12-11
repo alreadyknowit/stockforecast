@@ -91,8 +91,13 @@ def combined_as_module_rows(
     return result
 
 
-def weight_history(weights: pd.DataFrame) -> tuple[dict[str, pd.DataFrame], list[str]]:
-    """One line per refit and part: status, rows, dates, label cutoff, weights, w_zero."""
+def weight_history(
+    weights: pd.DataFrame, disabled: tuple[str, ...] | list[str] = ()
+) -> tuple[dict[str, pd.DataFrame], list[str]]:
+    """One line per refit and part: status, rows, dates, label cutoff, weights, w_zero.
+
+    A module in ``disabled`` (combine.disabled_modules) shows its weight as "0 (off)".
+    """
     frame = weights.assign(fit_grid_date=_dates(weights["fit_grid_date"]))
     tables: dict[str, pd.DataFrame] = {}
     reasons: list[str] = []
@@ -113,7 +118,10 @@ def weight_history(weights: pd.DataFrame) -> tuple[dict[str, pd.DataFrame], list
             for module in modules:
                 eligible = bool(group.loc[group["module"] == module, "eligible"].iloc[0])
                 weight = by_module.get(module, 0.0)
-                record[module] = f"{weight:.3f}" if eligible else "-"
+                if module in disabled:
+                    record[module] = f"{weight:g} (off)"
+                else:
+                    record[module] = f"{weight:.3f}" if eligible else "-"
             record["w_zero"] = f"{float(first['w_zero']):.3f}"
             records.append(record)
             if first["status"] != "OK" and isinstance(first["reason"], str):
@@ -225,6 +233,7 @@ def build_combined_report(
     stock_target: str,
     regime_target: str,
     expected_build_id: str | None = None,
+    disabled: tuple[str, ...] | list[str] = (),
 ) -> CombinedReport:
     combined_rows = combined_as_module_rows(combined, stock_target, regime_target)
     parts = [combined_rows]
@@ -234,7 +243,7 @@ def build_combined_report(
     errors = build_module_report(
         everything, dataset, phase, horizon_weeks, min_universe, expected_build_id
     )
-    history, reasons = weight_history(weights)
+    history, reasons = weight_history(weights, disabled)
     averages, note = average_weights(weights, dataset, phase)
     return CombinedReport(
         errors=errors,
@@ -284,7 +293,8 @@ def render_combined_report(report: CombinedReport, phase: str) -> list[str]:
     for part, table in report.weight_history.items():
         lines.append("")
         lines.append(
-            f"== weight history, {part} part (one line per refit; '-' = module not eligible) =="
+            f"== weight history, {part} part (one line per refit; '-' = module not eligible; "
+            "'(off)' = combine.disabled_modules) =="
         )
         lines.extend(table.to_string(index=False).splitlines() if not table.empty else ["(none)"])
     if report.prior_reasons:

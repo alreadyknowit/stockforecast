@@ -587,6 +587,13 @@ def ablation(
         ]
         record["removal_hurts"] = bool(worse)
         records.append(record)
+    if config.combine.disabled_modules:
+        notes.append(
+            "combine.disabled_modules ("
+            + ", ".join(config.combine.disabled_modules)
+            + ") have weight 0 in the full refit and in every variant, so 'without' rows of "
+            "those modules equal the full refit"
+        )
     return pd.DataFrame.from_records(records), notes
 
 
@@ -917,8 +924,62 @@ def build_eval_report(
             "first_date": str(dates[0]) if dates else None,
             "last_date": str(dates[-1]) if dates else None,
             "banner": banner,
+            "ci_level": level,
+            "skill": skill_summary(accuracy, comparisons),
+            "coverage": coverage_summary(calibration_tables["calibration_coverage"], cfg),
         },
     )
+
+
+def _num(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return None if math.isnan(number) else number
+
+
+def skill_summary(accuracy: pd.DataFrame, comparisons: pd.DataFrame) -> dict[str, Any]:
+    """Per target: the combined forecast's R2_vs_zero (with CI) and whether it beats zero."""
+    result: dict[str, Any] = {}
+    for target in TARGETS:
+        entry: dict[str, Any] = {}
+        if not accuracy.empty:
+            row = accuracy.loc[(accuracy["target"] == target) & (accuracy["model"] == COMBINED)]
+            if len(row):
+                entry.update(
+                    n=int(row["n"].iloc[0]),
+                    r2_vs_zero=_num(row["R2_vs_zero"].iloc[0]),
+                    r2_ci_low=_num(row["R2_ci_low"].iloc[0]),
+                    r2_ci_high=_num(row["R2_ci_high"].iloc[0]),
+                )
+        if not comparisons.empty:
+            row = comparisons.loc[
+                (comparisons["target"] == target)
+                & (comparisons["model"] == COMBINED)
+                & (comparisons["baseline"] == BASELINE_ZERO)
+            ]
+            if len(row):
+                entry.update(
+                    beats_zero=bool(row["beats"].iloc[0]),
+                    r2_diff_vs_zero=_num(row["R2_diff"].iloc[0]),
+                    dm_p=_num(row["DM_p"].iloc[0]),
+                )
+        if entry:
+            result[target] = entry
+    return result
+
+
+def coverage_summary(coverage: pd.DataFrame, cfg: Any) -> dict[str, Any]:
+    """Realized coverage per nominal level at the configured k (empty if not assessable)."""
+    if coverage.empty:
+        return {}
+    configured = coverage.loc[coverage["k"] == float(cfg.integrity_k)]
+    return {
+        f"{float(r.level):g}": {"coverage": _num(r.coverage), "n": int(r.n)}
+        for r in configured.itertuples(index=False)
+        if int(r.n) > 0
+    }
 
 
 def _verdict(

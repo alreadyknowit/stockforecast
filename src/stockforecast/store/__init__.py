@@ -172,6 +172,33 @@ CREATE TABLE IF NOT EXISTS combined_predictions (
     dataset_build_id VARCHAR NOT NULL
 );
 
+-- Append-only log of `predict` forecasts. Derived from saved models, but never
+-- rebuilt, purged or deleted by any command: it is the record live scoring reads.
+-- One row per (model_id, ticker, as_of); a repeated predict adds nothing.
+CREATE TABLE IF NOT EXISTS prediction_log (
+    prediction_id VARCHAR PRIMARY KEY,
+    created_at TIMESTAMP NOT NULL,
+    model_id VARCHAR NOT NULL,
+    ticker VARCHAR NOT NULL,
+    as_of TIMESTAMP NOT NULL,
+    base_day DATE,
+    base_close DOUBLE,
+    target_week_start DATE NOT NULL,
+    target_week_end DATE NOT NULL,
+    y_total_hat DOUBLE,
+    price_hat DOUBLE,
+    price_lower_50 DOUBLE,
+    price_upper_50 DOUBLE,
+    price_lower_80 DOUBLE,
+    price_upper_80 DOUBLE,
+    price_lower_90 DOUBLE,
+    price_upper_90 DOUBLE,
+    weight_coverage DOUBLE,
+    integrity_score DOUBLE,
+    outside_universe BOOLEAN NOT NULL,
+    UNIQUE (model_id, ticker, as_of)
+);
+
 -- Derived, rebuildable FinBERT headline scores. Holds no time used for
 -- visibility: features join it to the news_company observation and filter on
 -- that observation's available_time. scored_at is audit information only.
@@ -1109,6 +1136,51 @@ class Store:
             return pd.DataFrame()
         return self.connection.execute(
             "SELECT * FROM combined_predictions ORDER BY grid_date, ticker"
+        ).fetchdf()
+
+    def log_prediction(self, row: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Append one prediction_log row unless (model_id, ticker, as_of) is already logged.
+
+        Returns (inserted, the stored row). Existing rows are never changed.
+        """
+        as_of = _as_utc_naive(row["as_of"], "as_of")
+        existing = self.connection.execute(
+            "SELECT * FROM prediction_log WHERE model_id = ? AND ticker = ? AND as_of = ?",
+            [row["model_id"], row["ticker"], as_of],
+        ).fetchdf()
+        if not existing.empty:
+            return False, existing.iloc[0].to_dict()
+        prepared = {
+            **row,
+            "as_of": as_of,
+            "created_at": _as_utc_naive(row["created_at"], "created_at"),
+        }
+        columns = [
+            item[0]
+            for item in self.connection.execute(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_name = 'prediction_log' ORDER BY ordinal_position"
+            ).fetchall()
+        ]
+        missing = sorted(set(columns) - set(prepared))
+        if missing:
+            raise ValueError(f"prediction_log row lacks column(s) {missing}")
+        self.connection.execute(
+            f"INSERT INTO prediction_log ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            [None if _is_null(prepared[name]) else prepared[name] for name in columns],
+        )
+        stored = self.connection.execute(
+            "SELECT * FROM prediction_log WHERE prediction_id = ?", [row["prediction_id"]]
+        ).fetchdf()
+        return True, stored.iloc[0].to_dict()
+
+    def read_prediction_log(self) -> pd.DataFrame:
+        """Every logged prediction (empty frame if the table does not exist yet)."""
+        if not self._has_table("prediction_log"):
+            return pd.DataFrame()
+        return self.connection.execute(
+            "SELECT * FROM prediction_log ORDER BY as_of, ticker, created_at"
         ).fetchdf()
 
     def _has_table(self, table: str) -> bool:

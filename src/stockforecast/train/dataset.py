@@ -134,6 +134,160 @@ def _missing_message(problems: list[tuple[str, date, list[str], int]]) -> str:
     return "\n".join(lines)
 
 
+def grid_feature_rows(
+    store: Store,
+    symbols: list[str],
+    grid_cutoffs: dict[date, datetime],
+    all_features: list[str],
+) -> pd.DataFrame:
+    """Stored feature_values rows whose as_of is exactly the grid cutoff of their grid date.
+
+    ``grid_cutoffs`` maps grid date -> naive UTC grid_as_of. The global row ('*') is
+    always included. Nothing is computed or filled here.
+    """
+    stored = stored_feature_values(store, [*symbols, GLOBAL_TICKER])
+    if stored.empty:
+        return stored.assign(grid_date=pd.Series(dtype="object"))
+    stored = stored.assign(
+        grid_date=pd.to_datetime(stored["grid_date"]).dt.date,
+        as_of=pd.to_datetime(stored["as_of"]),
+    )
+    expected = stored["grid_date"].map(grid_cutoffs)
+    return stored.loc[
+        expected.notna()
+        & (stored["as_of"] == expected)
+        & stored["feature"].isin(set(all_features))
+    ].copy()
+
+
+def missing_feature_pairs(
+    used: pd.DataFrame,
+    tickers: list[str],
+    grid_dates: list[date],
+    registry: dict[str, FeatureSpec],
+) -> list[tuple[str, date, list[str], int]]:
+    """(ticker, grid_date, modules, count) of every pair lacking registry features."""
+    ticker_features, global_features = feature_columns(registry)
+    return _missing_pairs(used, tickers, grid_dates, ticker_features, global_features, registry)
+
+
+def wide_features(used: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(ticker rows indexed by ticker, grid_date; global rows indexed by grid_date)."""
+    ticker_wide = used.loc[used["ticker"] != GLOBAL_TICKER].pivot(
+        index=["ticker", "grid_date"], columns="feature", values="value"
+    )
+    global_wide = used.loc[used["ticker"] == GLOBAL_TICKER].pivot(
+        index="grid_date", columns="feature", values="value"
+    )
+    return ticker_wide, global_wide
+
+
+@dataclass
+class PriceContext:
+    """The SPY calendar and the latest stored SPY price time every target is read at."""
+
+    latest_price_time: datetime
+    spy_ledger: LedgerView
+    spy: PriceSeries
+    calendar: list[date]
+
+
+def price_context(store: Store) -> PriceContext:
+    latest_price_time = latest_available_time(store, "global", "price_daily", "SPY", "close")
+    if latest_price_time is None:
+        raise DatasetError("no stored SPY prices; run `python -m stockforecast fetch prices`")
+    spy_ledger = LedgerView(store, "global", "price_daily", "SPY")
+    spy = PriceSeries.from_panel(
+        AsOfPanel(store, "global", "price_daily", "SPY"), latest_price_time, ledger=spy_ledger
+    )
+    return PriceContext(latest_price_time, spy_ledger, spy, spy.trading_days())
+
+
+def ticker_prices(
+    store: Store, item: TickerConfig, context: PriceContext
+) -> tuple[PriceSeries, PriceSeries | None]:
+    """The stock's and its sector ETF's price series at the context's price time."""
+    symbol = item.ticker.upper()
+    stock = PriceSeries.from_panel(
+        AsOfPanel(store, "ticker", "price_daily", symbol),
+        context.latest_price_time,
+        context.calendar,
+        LedgerView(store, "ticker", "price_daily", symbol),
+    )
+    sector = (
+        PriceSeries.from_panel(
+            AsOfPanel(store, "sector", "price_daily", item.sector_etf.upper()),
+            context.latest_price_time,
+            context.calendar,
+            LedgerView(store, "sector", "price_daily", item.sector_etf.upper()),
+        )
+        if item.sector_etf
+        else None
+    )
+    return stock, sector
+
+
+def target_records(
+    store: Store,
+    item: TickerConfig,
+    weeks: list[tuple[date, str]],
+    horizon: int,
+    context: PriceContext,
+) -> list[dict[str, Any]]:
+    """Meta and target columns of one ticker for (grid_date, phase) weeks."""
+    stock, sector = ticker_prices(store, item, context)
+    records: list[dict[str, Any]] = []
+    for grid_date, phase in weeks:
+        target = compute_target(
+            grid_date,
+            horizon,
+            stock,
+            context.spy,
+            sector,
+            context.latest_price_time,
+            context.spy_ledger,
+        )
+        records.append(
+            {
+                "ticker": item.ticker.upper(),
+                "phase": phase,
+                "grid_date": grid_date,
+                "sector": item.sector,
+                "sector_etf": item.sector_etf,
+                **target,
+            }
+        )
+    return records
+
+
+def assemble_frame(
+    records: list[dict[str, Any]],
+    ticker_wide: pd.DataFrame,
+    global_wide: pd.DataFrame,
+    all_features: list[str],
+) -> pd.DataFrame:
+    """Join feature columns onto target records; features become float64 (NULL stays NaN)."""
+    frame = pd.DataFrame.from_records(records)
+    frame = frame.join(ticker_wide, on=["ticker", "grid_date"]).join(
+        global_wide, on="grid_date"
+    )
+    for name in all_features:
+        if name not in frame.columns:
+            frame[name] = None
+    return pd.concat(
+        [
+            frame.drop(columns=all_features),
+            frame[all_features].apply(pd.to_numeric, errors="raise").astype("float64"),
+        ],
+        axis=1,
+    )
+
+
+def integrity_scores(frame: pd.DataFrame, core: list[str]) -> pd.Series | float:
+    """Share of the core features present in each row (NaN when there are no core features)."""
+    return frame[core].notna().mean(axis=1) if core else float("nan")
+
+
 def config_hashes(config_dir: Path) -> dict[str, str]:
     return {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -162,94 +316,31 @@ def build_dataset(
 
     # ---- feature values: exactly the grid as_of of each grid date
     grid_cutoffs = {week.date: _naive(grid_as_of(week.date)) for week in grid}
-    stored = stored_feature_values(store, [*symbols, GLOBAL_TICKER])
-    if stored.empty:
-        used = stored.assign(grid_date=pd.Series(dtype="object"))
-    else:
-        stored = stored.assign(
-            grid_date=pd.to_datetime(stored["grid_date"]).dt.date,
-            as_of=pd.to_datetime(stored["as_of"]),
-        )
-        expected = stored["grid_date"].map(grid_cutoffs)
-        used = stored.loc[
-            expected.notna()
-            & (stored["as_of"] == expected)
-            & stored["feature"].isin(set(all_features))
-        ].copy()
+    used = grid_feature_rows(store, symbols, grid_cutoffs, all_features)
     problems = _missing_pairs(
         used, symbols, list(grid_cutoffs), ticker_features, global_features, registry
     )
     if problems:
         raise DatasetError(_missing_message(problems))
-
-    ticker_wide = used.loc[used["ticker"] != GLOBAL_TICKER].pivot(
-        index=["ticker", "grid_date"], columns="feature", values="value"
-    )
-    global_wide = used.loc[used["ticker"] == GLOBAL_TICKER].pivot(
-        index="grid_date", columns="feature", values="value"
-    )
+    ticker_wide, global_wide = wide_features(used)
 
     # ---- targets
-    latest_price_time = latest_available_time(store, "global", "price_daily", "SPY", "close")
-    if latest_price_time is None:
-        raise DatasetError("no stored SPY prices; run `python -m stockforecast fetch prices`")
-    spy_ledger = LedgerView(store, "global", "price_daily", "SPY")
-    spy = PriceSeries.from_panel(
-        AsOfPanel(store, "global", "price_daily", "SPY"), latest_price_time, ledger=spy_ledger
-    )
-    calendar = spy.trading_days()
+    context = price_context(store)
+    latest_price_time = context.latest_price_time
     horizon = settings.horizon_weeks
+    weeks = [(week.date, week.phase) for week in grid]
     records: list[dict[str, Any]] = []
     for item in tickers:
-        symbol = item.ticker.upper()
-        stock = PriceSeries.from_panel(
-            AsOfPanel(store, "ticker", "price_daily", symbol),
-            latest_price_time,
-            calendar,
-            LedgerView(store, "ticker", "price_daily", symbol),
-        )
-        sector = (
-            PriceSeries.from_panel(
-                AsOfPanel(store, "sector", "price_daily", item.sector_etf.upper()),
-                latest_price_time,
-                calendar,
-                LedgerView(store, "sector", "price_daily", item.sector_etf.upper()),
-            )
-            if item.sector_etf
-            else None
-        )
-        for week in grid:
-            target = compute_target(
-                week.date, horizon, stock, spy, sector, latest_price_time, spy_ledger
-            )
-            records.append(
-                {
-                    "ticker": symbol,
-                    "phase": week.phase,
-                    "grid_date": week.date,
-                    "sector": item.sector,
-                    "sector_etf": item.sector_etf,
-                    **target,
-                }
-            )
-    frame = pd.DataFrame.from_records(records)
-    frame = frame.join(ticker_wide, on=["ticker", "grid_date"]).join(
-        global_wide, on="grid_date"
-    )
-    frame = pd.concat(
-        [
-            frame.drop(columns=all_features),
-            frame[all_features].apply(pd.to_numeric, errors="raise").astype("float64"),
-        ],
-        axis=1,
-    )
+        records.extend(target_records(store, item, weeks, horizon, context))
+    frame = assemble_frame(records, ticker_wide, global_wide, all_features)
 
     # ---- tiers (window rows, information only) and integrity score
     window_rows = frame.loc[frame["phase"] == "window"]
     tiers = feature_tiers(window_rows, all_features, model_config.tiers)
     core = [name for name, info in tiers.items() if info["tier"] == CORE]
-    integrity = frame[core].notna().mean(axis=1) if core else float("nan")
-    frame = frame.assign(integrity_score=integrity)[[*META_COLUMNS, *all_features]].copy()
+    frame = frame.assign(integrity_score=integrity_scores(frame, core))[
+        [*META_COLUMNS, *all_features]
+    ].copy()
 
     status = used[
         ["ticker", "grid_date", "as_of", "feature", "module", "status", "reason"]
@@ -464,6 +555,15 @@ def leak_check(
 __all__ = [
     "DatasetBuild",
     "DatasetError",
+    "PriceContext",
+    "assemble_frame",
+    "grid_feature_rows",
+    "integrity_scores",
+    "missing_feature_pairs",
+    "price_context",
+    "target_records",
+    "ticker_prices",
+    "wide_features",
     "LoadedDataset",
     "META_COLUMNS",
     "build_dataset",

@@ -340,3 +340,38 @@ def test_store_replaces_combined_tables_and_rejects_broken_weights(tmp_path: Pat
         with pytest.raises(ValueError):
             store.replace_combined(broken, result.predictions)
         assert len(store.read_combine_weights()) == len(result.weights)
+
+
+def test_disabled_regime_gets_weight_zero_and_spy_part_is_the_market_mean_share() -> None:
+    dataset = _fixture_dataset()
+    # regime is the informative market module here, so a fit would want it.
+    predictions = _fixture_predictions(dataset, informative_market=("regime",))
+    config = _config()
+    assert config.combine.disabled_modules == ["regime"]  # the configured default
+    result = run_combine(dataset, predictions, config, "fixture")
+
+    regime = result.weights.loc[result.weights["module"] == "regime"]
+    assert len(regime) == len(result.schedule)
+    assert (regime["weight"] == 0.0).all() and (regime["prior_weight"] == 0.0).all()
+    assert not regime["eligible"].any()
+    spy_fits = [fit for fit in result.fits if fit.part == "spy"]
+    assert all(fit.disabled == ("regime",) for fit in spy_fits)
+    assert any(fit.status == "OK" for fit in spy_fits)
+
+    scored = result.predictions.loc[result.predictions["status"] != "SKIPPED"]
+    assert (scored["contrib_regime"].fillna(0.0) == 0.0).all()
+    pd.testing.assert_series_equal(
+        scored["y_spy_hat"], scored["contrib_baseline_market_mean"], check_names=False
+    )
+    market = predictions.loc[predictions["module"] == "baseline_market_mean"].assign(
+        grid_date=lambda frame: frame["grid_date"].map(lambda v: pd.Timestamp(v).date())
+    ).set_index("grid_date")["prediction"]
+    fit_by_date = {fit.fit_date: fit for fit in spy_fits}
+    for row in scored.itertuples(index=False):
+        weight = fit_by_date[row.weights_fit_grid_date].weights["baseline_market_mean"]
+        assert row.y_spy_hat == pytest.approx(weight * market[row.grid_date], abs=1e-15)
+
+    enabled = run_combine(
+        dataset, predictions, _config(disabled_modules=[]), "fixture"
+    ).weights
+    assert enabled.loc[enabled["module"] == "regime", "weight"].max() > 0.0

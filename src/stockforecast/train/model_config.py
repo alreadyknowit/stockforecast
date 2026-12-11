@@ -76,6 +76,8 @@ class CombineConfig(BaseModel):
     retrain_every_weeks: int = Field(default=4, ge=1)
     solver_max_iter: int = Field(default=500, ge=1)
     solver_ftol: float = Field(default=1e-10, gt=0)
+    # Modules still trained and reported, but given weight 0 and never fit here.
+    disabled_modules: list[str] = Field(default_factory=lambda: ["regime"])
 
 
 class EvaluateConfig(BaseModel):

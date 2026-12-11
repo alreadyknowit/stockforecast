@@ -27,7 +27,12 @@ from stockforecast.calendar_utils import (
     last_complete_friday,
     weekly_grid,
 )
-from stockforecast.features.cross_section import compute_cross_section
+from stockforecast.features.build import (
+    BUILD_MODULES,
+    XS_BASE_MODULES,
+    build_cross_section,
+    build_feature_values,
+)
 from stockforecast.features.events import parse_filings
 from stockforecast.features.fundamental import compute_fundamentals
 from stockforecast.features.macro import fred_series_titles
@@ -35,10 +40,6 @@ from stockforecast.features.registry import feature_registry, load_feature_confi
 from stockforecast.features.sentiment import FinbertScorer, score_news
 from stockforecast.features.service import (
     FeatureService,
-    global_rows_for_storage,
-    quarter_rows_for_storage,
-    rows_for_storage,
-    xs_rows_for_storage,
 )
 from stockforecast.features.technical import price_frame
 from stockforecast.features.types import (
@@ -1350,11 +1351,9 @@ def report_availability(
         typer.echo(f"  {family}: {count}")
 
 
-BUILD_MODULES = sorted(TICKER_MODULES | GLOBAL_MODULES)
 # Leak-check poison: every red-flag, material, leadership, and earnings item at once.
 LEAK_CHECK_FILING_ITEMS = ["1.01", "1.03", "2.02", "3.01", "4.01", "4.02", "5.02"]
 LEAK_CHECK_HEADLINE = "POISONED FUTURE HEADLINE plunges on fraud probe"
-XS_BASE_MODULES = ("events", "fundamental", "news", "technical", "valuation")
 
 
 def _feature_modules(value: str | None, allowed: set[str] | frozenset[str]) -> set[str]:
@@ -1515,55 +1514,26 @@ def features_build(
     ok_counts: Counter[str] = Counter()
     missing_counts: Counter[str] = Counter()
     reasons: dict[str, Counter[str]] = {}
-    row_count = 0
+
+    def count(label: str, rows: list[dict[str, object]]) -> None:
+        _count_rows(label, rows, ok_counts, missing_counts, reasons)
+
     open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
     with open_store as store:
         run_id = "dry-run" if dry_run else store.begin_run("features build")
         service = FeatureService(store)
-        if global_modules:
-            if not service.spf_mapping.usable and "fed" in global_modules:
-                typer.echo(f"NOTE: {service.spf_mapping.skip_reason}")
-            if not dry_run:
-                store.connection.execute("BEGIN TRANSACTION")
-            for grid_date, cutoff in grid:
-                global_rows = global_rows_for_storage(
-                    grid_date, service.compute_global(cutoff), global_modules, run_id
-                )
-                row_count += len(global_rows)
-                _count_rows("GLOBAL", global_rows, ok_counts, missing_counts, reasons)
-                if not dry_run:
-                    store.replace_feature_values(GLOBAL_TICKER, cutoff, global_rows)
-            if not dry_run:
-                store.connection.execute("COMMIT")
-        for ticker_config in selected_tickers:
-            ticker = ticker_config.ticker.upper()
-            if not dry_run:
-                store.connection.execute("BEGIN TRANSACTION")
-            for grid_date, cutoff in grid:
-                computation = service.compute(
-                    ticker,
-                    cutoff,
-                    ticker_config.sector,
-                    sector_etf=ticker_config.sector_etf,
-                    aliases=getattr(ticker_config, "aliases", None),
-                )
-                feature_rows = rows_for_storage(
-                    ticker, grid_date, cutoff, computation, ticker_modules, run_id
-                )
-                row_count += len(feature_rows)
-                _count_rows(ticker, feature_rows, ok_counts, missing_counts, reasons)
-                if not dry_run:
-                    store.replace_feature_values(ticker, cutoff, feature_rows)
-                    if ticker_modules & {"fundamental", "valuation"}:
-                        store.replace_quarterly_flows(
-                            ticker,
-                            grid_date,
-                            cutoff,
-                            quarter_rows_for_storage(computation.fundamental_context),
-                            run_id,
-                        )
-            if not dry_run:
-                store.connection.execute("COMMIT")
+        if global_modules and not service.spf_mapping.usable and "fed" in global_modules:
+            typer.echo(f"NOTE: {service.spf_mapping.skip_reason}")
+        row_count = build_feature_values(
+            store,
+            service,
+            selected_tickers,
+            grid,
+            selected_modules,
+            run_id,
+            write=not dry_run,
+            on_rows=count,
+        )
         if not dry_run:
             store.end_run(run_id, f"feature_rows={row_count}")
 
@@ -1596,60 +1566,31 @@ def features_build_xs(
     data_dir = _store_dir_or_fail(resolved)
     configured = resolved.tickers
     sectors = {item.ticker.upper(): item.sector for item in configured}
+    ok_counts: Counter[str] = Counter()
+    missing_counts: Counter[str] = Counter()
+    reasons: dict[str, Counter[str]] = {}
+
+    def count(label: str, rows: list[dict[str, object]]) -> None:
+        _count_rows(label, rows, ok_counts, missing_counts, reasons)
+
     open_store = Store(data_dir, read_only=True) if dry_run else Store(data_dir)
     with open_store as store:
         service = FeatureService(store)
-        registry = service.registry
-        base_features = sorted(
-            spec.base_feature
-            for spec in registry.values()
-            if spec.module == XS_MODULE
-            and spec.base_feature
-            and registry[spec.base_feature].module in base_modules
+        run_id = "dry-run" if dry_run else store.begin_run("features build-xs")
+        result = build_cross_section(
+            store, service, sectors, base_modules, run_id, write=not dry_run, on_rows=count
         )
-        stored = store.read_feature_values()
-        stored = stored.loc[
-            stored["ticker"].isin(list(sectors)) & stored["feature"].isin(base_features)
-        ]
-        if stored.empty:
+        if result is None:
+            if not dry_run:
+                store.end_run(run_id, "xs_rows=0 (no stored base feature values)")
             typer.echo("No stored base feature values; run `features build` first.")
             return
-        run_id = "dry-run" if dry_run else store.begin_run("features build-xs")
-        ok_counts: Counter[str] = Counter()
-        missing_counts: Counter[str] = Counter()
-        reasons: dict[str, Counter[str]] = {}
-        universe: dict[str, list[int]] = {}
-        row_count = 0
         if not dry_run:
-            store.connection.execute("BEGIN TRANSACTION")
-        for as_of_value, group in stored.groupby("as_of", sort=True):
-            cutoff = pd.Timestamp(as_of_value).to_pydatetime().replace(tzinfo=timezone.utc)
-            grid_date = pd.Timestamp(group["grid_date"].iloc[0]).date()
-            base: dict[str, dict[str, tuple[float | None, str | None]]] = {
-                ticker: {} for ticker in sectors
-            }
-            for row in group.itertuples(index=False):
-                value = None if pd.isna(row.value) else float(row.value)
-                base[str(row.ticker)][str(row.feature)] = (value, row.reason)
-            base = {ticker: values for ticker, values in base.items() if values}
-            xs = compute_cross_section(
-                base, sectors, service.settings, registry, base_modules
-            )
-            for ticker, values in xs.items():
-                rows = xs_rows_for_storage(grid_date, values, run_id)
-                row_count += len(rows)
-                _count_rows(ticker, rows, ok_counts, missing_counts, reasons)
-                for name, value in values.items():
-                    if name.startswith("xs_rank__") and "universe_size" in value.details:
-                        universe.setdefault(name, []).append(int(value.details["universe_size"]))
-                if not dry_run:
-                    store.replace_feature_values(ticker, cutoff, rows)
-        if not dry_run:
-            store.connection.execute("COMMIT")
-            store.end_run(run_id, f"xs_rows={row_count}")
+            store.end_run(run_id, f"xs_rows={result.row_count}")
+    universe = result.universe
     typer.echo(
-        f"As-of dates: {stored['as_of'].nunique()}; tickers: {stored['ticker'].nunique()}; "
-        f"base modules: {','.join(sorted(base_modules))}; xs rows: {row_count}"
+        f"As-of dates: {result.as_of_dates}; tickers: {result.tickers}; "
+        f"base modules: {','.join(sorted(base_modules))}; xs rows: {result.row_count}"
     )
     typer.echo(
         f"min_universe={service.settings['xs']['min_universe']} "
@@ -2679,6 +2620,11 @@ def train_combine() -> None:
         f"min_module_coverage {cfg.min_module_coverage:g}, min_weight_dates "
         f"{cfg.min_weight_dates}, refit every {cfg.retrain_every_weeks} grid weeks."
     )
+    if cfg.disabled_modules:
+        typer.echo(
+            f"Disabled modules (weight 0 in every fit, still trained and reported): "
+            f"{', '.join(cfg.disabled_modules)}"
+        )
     typer.echo(
         f"Fits: {len(schedule)} dates ({schedule[0]}..{schedule[-1]}); lag rule: a fit at T "
         "uses labels with label_available_time <= grid_as_of(T) only."
@@ -2699,7 +2645,12 @@ def train_combine() -> None:
         )
         last = fits[-1]
         shown = ", ".join(
-            f"{module} {last.weights[module]:.3f}" + ("" if last.eligible[module] else " (-)")
+            f"{module} {last.weights[module]:.3f}"
+            + (
+                " (disabled)"
+                if module in last.disabled
+                else ("" if last.eligible[module] else " (-)")
+            )
             for module in last.modules
         )
         typer.echo(
@@ -2710,7 +2661,8 @@ def train_combine() -> None:
     typer.echo(
         "combined_predictions rows: "
         + ", ".join(f"{k}={int(v)}" for k, v in status_counts.items())
-        + " ('(-)' = module not eligible in that fit)"
+        + " ('(-)' = module not eligible in that fit; '(disabled)' = "
+        "combine.disabled_modules, weight 0, not fit)"
     )
     skipped = result.predictions.loc[result.predictions["status"] == "SKIPPED", "reason"]
     for reason, count in Counter(skipped).most_common(3):
@@ -2769,6 +2721,7 @@ def report_combined(
         model_config.walk_forward.stock_target,
         model_config.walk_forward.regime_target,
         expected_build_id=build_id,
+        disabled=model_config.combine.disabled_modules,
     )
     for line in render_combined_report(report, phase):
         typer.echo(line)
@@ -2818,7 +2771,7 @@ def train_final_command() -> None:
         raise typer.Exit(1)
     predictions, weights, combined = _read_derived(data_dir)
     try:
-        fits = latest_fits(weights)
+        fits = latest_fits(weights, model_config.combine.disabled_modules)
     except CombineError as error:
         typer.echo(f"ERROR: {error}", err=True)
         raise typer.Exit(1) from error
@@ -2839,6 +2792,7 @@ def train_final_command() -> None:
         model_config.walk_forward.stock_target,
         model_config.walk_forward.regime_target,
         expected_build_id=build_id,
+        disabled=model_config.combine.disabled_modules,
     )
     report_lines = render_combined_report(report, "window")
     residuals = residual_quantiles(combined, loaded.frame, "window")
@@ -2860,6 +2814,12 @@ def train_final_command() -> None:
             "label_ok": int((frame["label_status"] == "OK").sum()),
         },
         "training": training_payload(predictors),
+        # The integrity score's core features (dataset tiers): predict reuses them.
+        "integrity_core_features": [
+            name for name, item in loaded.manifest["features"].items()
+            if item.get("tier_window") == "core"
+        ],
+        "combine_disabled_modules": list(model_config.combine.disabled_modules),
         "weights": {
             "fit_grid_date": fits[PART_EXCESS].fit_date.isoformat(),
             "status": {part: fit.status for part, fit in fits.items()},
@@ -3179,3 +3139,435 @@ def universe_check(
     typer.echo(f"Wrote {write} ({kept} tickers kept).")
     if status_counts.get("FAIL", 0):
         raise typer.Exit(code=1)
+
+
+# --------------------------------------------------------------------------- predict
+
+PREDICTIONS_DIR = PROJECT_ROOT / "predictions"
+
+
+def _predict_fetch(resolved: object, specs: list[object]) -> None:
+    """Run the incremental fetchers for the requested tickers, macro and fed; score news.
+
+    A missing key or a failing source is reported and skipped; the freshness section of
+    each forecast then shows what is stored.
+    """
+    from stockforecast.features.sentiment import score_news as score_news_items
+
+    settings = resolved.settings
+    data_dir = Path(settings.data_dir)
+    tickers = [spec.ticker for spec in specs]
+    typer.echo(f"== fetch (incremental) for {', '.join(tickers)}, macro and fed ==")
+    symbols = [("ticker", ticker) for ticker in tickers]
+    symbols += sorted({("sector", spec.config.sector_etf.upper()) for spec in specs})
+    symbols += [("global", benchmark.upper()) for benchmark in settings.benchmarks]
+    symbols = list(dict.fromkeys(symbols))
+
+    def secret(name: str) -> str | None:
+        value = resolved.secrets.get(name)
+        text = value.get_secret_value().strip() if value else ""
+        return text or None
+
+    def step(label: str, action: object) -> None:
+        typer.echo(f"-- {label} --")
+        try:
+            action()
+        except Exception as error:  # noqa: BLE001 - reported, the forecast states freshness
+            typer.echo(f"  ERROR ({label}): {type(error).__name__}: {error}")
+
+    with Store(data_dir) as store:
+
+        def prices() -> None:
+            start, end = _price_range(
+                date.today(), settings.warmup_weeks + settings.window_weeks,
+                settings.price_buffer_days,
+            )
+            if end < start:
+                typer.echo("  no closed price dates in range")
+                return
+            _print_fetch_summaries(
+                fetch_prices(
+                    store, symbols, start, end, tiingo_api_key=secret("TIINGO_API_KEY"),
+                    symbol_delay_seconds=settings.price_symbol_delay_seconds,
+                )
+            )
+
+        def edgar() -> None:
+            email = secret("SEC_USER_AGENT_EMAIL")
+            if email is None:
+                typer.echo("  skipped: SEC_USER_AGENT_EMAIL is not set")
+                return
+            start, end = _edgar_range(resolved)
+            client = EdgarClient(
+                email, max_requests_per_second=settings.edgar_max_requests_per_second
+            )
+            _print_edgar_summaries(
+                fetch_edgar(
+                    store, tickers, start, end, data_dir, load_concepts(), client,
+                    cik_lists={spec.ticker: spec.config.ciks for spec in specs
+                               if spec.config.ciks},
+                )
+            )
+
+        def news() -> None:
+            key = secret("FINNHUB_API_KEY")
+            if key is None:
+                typer.echo("  skipped: FINNHUB_API_KEY is not set")
+                return
+            start, end = _news_range(resolved)
+            client = FinnhubClient(
+                key, max_requests_per_minute=settings.finnhub_max_requests_per_minute
+            )
+            _print_news_summaries(
+                fetch_news(
+                    store, tickers, start, end, client, window_days=settings.news_window_days,
+                    max_history_days=settings.news_max_history_days,
+                    per_request_cap=settings.news_per_request_cap,
+                )
+            )
+
+        def macro() -> None:
+            key = secret("FRED_API_KEY")
+            if key is None:
+                typer.echo("  skipped: FRED_API_KEY is not set")
+                return
+            start, end = macro_range(
+                fred_today(), settings.warmup_weeks, settings.window_weeks,
+                settings.macro_history_days_before_grid,
+            )
+            client = FredClient(key, max_requests_per_second=settings.fred_max_requests_per_second)
+            for summary in fetch_macro(store, load_macro_series(), start, end, client):
+                ranges = ", ".join(summary.ranges_fetched) if summary.ranges_fetched else "none"
+                typer.echo(
+                    f"global/{summary.series_id}: ranges fetched: {ranges}; rows written="
+                    f"{summary.rows_written}"
+                )
+                for reason in [*summary.missing, *summary.errors]:
+                    typer.echo(f"  {reason}")
+
+        def fed() -> None:
+            email = secret("SEC_USER_AGENT_EMAIL")
+            if email is None:
+                typer.echo("  skipped: SEC_USER_AGENT_EMAIL is not set")
+                return
+            start, end = macro_range(
+                date.today(), settings.warmup_weeks, settings.window_weeks,
+                settings.macro_history_days_before_grid,
+            )
+            summary = fetch_spf(store, start, end, SPFClient(email), data_dir / "cache")
+            typer.echo(
+                "  SPF: nothing to fetch" if summary.nothing_to_fetch else
+                f"  SPF: releases due {', '.join(summary.releases_due) or 'none'}; rows written "
+                f"{summary.rows_written}"
+            )
+            for reason in [*summary.missing, *summary.errors]:
+                typer.echo(f"  {reason}")
+
+        def score() -> None:
+            feature_settings = load_feature_config()
+            config = feature_settings["news"]
+            scorer = None
+            for ticker in tickers:
+                pending = news_items_to_score(
+                    store, ticker, str(config["model_revision"]), datetime.now(timezone.utc)
+                )
+                if not pending.empty and scorer is None:
+                    scorer = _news_scorer(
+                        str(config["model_id"]), str(config["model_revision"]),
+                        int(config["batch_size"]), int(config["max_length"]),
+                    )
+                summary = score_news_items(
+                    store, ticker,
+                    scorer if scorer is not None else _NoPendingScorer(config),
+                    feature_settings,
+                )
+                typer.echo(f"  {ticker}: headlines scored: {summary.items_scored}")
+
+        step("fetch prices", prices)
+        step("fetch edgar", edgar)
+        step("fetch news", news)
+        step("fetch macro", macro)
+        step("fetch fed", fed)
+        step("features score-news", score)
+
+
+def _universe_feature_builder(store: Store, universe: list[object]) -> object:
+    """Build every module (then xs) for the whole universe at one as_of (training code)."""
+
+    def build(as_of_day: date) -> str:
+        service = FeatureService(store)
+        cutoff = grid_as_of(as_of_day)
+        run_id = store.begin_run("predict: features build (one as_of)")
+        rows = build_feature_values(
+            store, service, universe, [(as_of_day, cutoff)], set(BUILD_MODULES), run_id
+        )
+        store.end_run(run_id, f"feature_rows={rows}")
+        sectors = {item.ticker.upper(): item.sector for item in universe}
+        run_id = store.begin_run("predict: features build-xs (one as_of)")
+        xs = build_cross_section(
+            store, service, sectors, set(XS_BASE_MODULES), run_id, as_of=cutoff
+        )
+        xs_rows = 0 if xs is None else xs.row_count
+        store.end_run(run_id, f"xs_rows={xs_rows}")
+        return (
+            f"{rows} feature rows for {len(universe)} tickers + global, {xs_rows} xs rows "
+            f"(as_of {cutoff:%Y-%m-%d %H:%M} UTC)"
+        )
+
+    return build
+
+
+def _interval_pool(combined: pd.DataFrame, frame: pd.DataFrame) -> pd.DataFrame:
+    """Walk-forward combined forecasts with their realized y_total (the interval pool)."""
+    if combined.empty:
+        return pd.DataFrame(
+            columns=["phase", "label_status", "label_available_time", "y_total",
+                     "y_total_hat", "status"]
+        )
+    left = combined.assign(
+        grid_date=combined["grid_date"].map(lambda value: pd.Timestamp(value).date())
+    )[["ticker", "grid_date", "y_total_hat", "status"]]
+    right = frame[["ticker", "grid_date", "phase", "label_status", "label_available_time",
+                   "y_total"]]
+    return left.merge(right, on=["ticker", "grid_date"], how="inner")
+
+
+def _dataset_check(bundle: object, loaded: object, combined: pd.DataFrame, forecast: object) -> (
+    list[str]
+):
+    """Compare with the saved model on the stored dataset row of the same (ticker, grid date)."""
+    frame = loaded.frame
+    rows = frame.loc[(frame["ticker"] == forecast.ticker) & (frame["grid_date"] == forecast.as_of)]
+    if rows.empty:
+        return [f"Dataset check: {forecast.as_of} is not a grid date of the latest dataset "
+                f"({loaded.paths['dataset'].stem}) for {forecast.ticker}; nothing to compare."]
+    stored = bundle.model.predict(rows, bundle.build_id).iloc[0]
+    lines = []
+    if pd.isna(stored["y_total_hat"]) or forecast.y_total_hat is None:
+        lines.append("Dataset check: no forecast on one side (nothing to compare).")
+    else:
+        diff = abs(float(stored["y_total_hat"]) - forecast.y_total_hat)
+        verdict = "identical" if diff == 0.0 else f"DIFFERS by {diff:.3e}"
+        lines.append(
+            f"Dataset check: the saved model on the stored dataset row "
+            f"({loaded.paths['dataset'].stem}) gives y_total_hat "
+            f"{float(stored['y_total_hat']):+.6f}; this prediction {forecast.y_total_hat:+.6f}: "
+            f"{verdict}."
+        )
+    label_until = bundle.info.get("label_until")
+    row = rows.iloc[0]
+    if label_until and row["label_status"] == "OK" and pd.Timestamp(
+        row["label_available_time"]
+    ) <= pd.Timestamp(label_until):
+        lines.append(
+            "WARNING: this row's label was in the final model's training data (in-sample); "
+            "its error says nothing about skill."
+        )
+    if not combined.empty:
+        walk = combined.loc[
+            (combined["ticker"] == forecast.ticker)
+            & (combined["grid_date"].map(lambda v: pd.Timestamp(v).date()) == forecast.as_of)
+        ]
+        if len(walk) and not pd.isna(walk["y_total_hat"].iloc[0]):
+            lines.append(
+                f"Walk-forward (out-of-sample) combined prediction stored for this row: "
+                f"y_total_hat {float(walk['y_total_hat'].iloc[0]):+.6f} [{walk['status'].iloc[0]}]"
+            )
+    return lines
+
+
+def _model_label_until(model_ids: set[str]) -> dict[str, str]:
+    """Training cutoff (info.json label_until) of each saved model that still exists."""
+    from stockforecast.models.registry import MODELS_DIR
+
+    result = {}
+    for model_id in model_ids:
+        info = Path(MODELS_DIR) / str(model_id) / "info.json"
+        if info.is_file():
+            until = json.loads(info.read_text(encoding="utf-8")).get("label_until")
+            if until:
+                result[str(model_id)] = until
+    return result
+
+
+def _predict_score() -> None:
+    from stockforecast.infer.predict import score_log
+    from stockforecast.infer.render import score_lines
+    from stockforecast.train.dataset import price_context
+
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    with Store(data_dir, read_only=True) as store:
+        log = store.read_prediction_log()
+        if log.empty:
+            typer.echo("prediction_log is empty; run `python -m stockforecast predict TICKER`.")
+            return
+        try:
+            context = price_context(store)
+        except DatasetError as error:
+            typer.echo(f"ERROR: {error}", err=True)
+            raise typer.Exit(1) from error
+        result = score_log(store, log, context, _model_label_until(set(log["model_id"])))
+    typer.echo(
+        f"prediction_log: {len(log)} prediction(s); stored SPY prices until "
+        f"{_ts(context.latest_price_time)}"
+    )
+    for line in score_lines(result):
+        typer.echo(line)
+
+
+@app.command("predict")
+def predict_command(
+    tickers: list[str] = typer.Argument(
+        ..., metavar="TICKER... | score", help="Tickers to forecast, or 'score' alone."
+    ),
+    model: str = typer.Option("latest", "--model", help="Model id or 'latest'."),
+    as_of: str = typer.Option(
+        "latest-grid", "--as-of", help="latest-grid (default) or a grid Friday YYYY-MM-DD."
+    ),
+    no_fetch: bool = typer.Option(False, "--no-fetch", help="Use stored data only."),
+    sector: str | None = typer.Option(None, "--sector", help="Sector of an outside ticker."),
+    sector_etf: str | None = typer.Option(
+        None, "--sector-etf", help="Sector ETF of an outside ticker."
+    ),
+) -> None:
+    """Forecast tickers with a saved model, with integrity, freshness and skill report.
+
+    `predict score` scores logged predictions whose target week has passed.
+    """
+    from stockforecast.infer.predict import (
+        PredictError,
+        config_warnings,
+        core_features,
+        ensure_universe_features,
+        feature_status_rows,
+        load_bundle,
+        log_row,
+        make_forecasts,
+        outside_feature_rows,
+        prediction_frame,
+        registry_problems,
+        resolve_as_of,
+        resolve_tickers,
+        target_week,
+    )
+    from stockforecast.infer.render import markdown, terminal_lines
+    from stockforecast.models.registry import MODELS_DIR, ModelRegistryError, resolve
+    from stockforecast.settings import DEFAULT_CONFIG_DIR
+    from stockforecast.train.dataset import config_hashes
+
+    if [item.lower() for item in tickers] == ["score"]:
+        _predict_score()
+        return
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    registry = _dataset_registry()
+    horizon = resolved.settings.horizon_weeks
+    now = datetime.now(timezone.utc)
+    try:
+        as_of_day = resolve_as_of(as_of, now)
+        specs = resolve_tickers(tickers, resolved.tickers, sector, sector_etf)
+        path = resolve(MODELS_DIR, model)
+    except (PredictError, ModelRegistryError) as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+    bundle = load_bundle(path)
+    problems = registry_problems(bundle, registry)
+    if problems:
+        typer.echo(
+            "ERROR: the model uses features the current registry does not define; refusing "
+            "to predict: " + "; ".join(problems),
+            err=True,
+        )
+        raise typer.Exit(1)
+    week_start, week_end = target_week(as_of_day, horizon)
+    typer.echo(
+        f"Model {bundle.model_id}; as_of {as_of_day} (cutoff {_ts(grid_as_of(as_of_day))}); "
+        f"target week {week_start}..{week_end}"
+    )
+    for warning in config_warnings(bundle, config_hashes(DEFAULT_CONFIG_DIR)):
+        typer.echo(warning)
+    for spec in specs:
+        if spec.outside:
+            typer.echo(f"WARNING: {spec.ticker} is outside the training universe: the model "
+                       "never saw this company")
+    if no_fetch:
+        typer.echo("--no-fetch: using stored data only.")
+    else:
+        _predict_fetch(resolved, specs)
+
+    loaded = _load_dataset_or_fail(data_dir)
+    universe = resolved.tickers
+    universe_symbols = [item.ticker.upper() for item in universe]
+    created_at = now.replace(microsecond=0)
+    try:
+        with Store(data_dir) as store:
+            note = ensure_universe_features(
+                store, universe_symbols, as_of_day, registry,
+                _universe_feature_builder(store, universe),
+            )
+            typer.echo(f"Features: {note}")
+            outside_rows = {}
+            if any(spec.outside for spec in specs):
+                service = FeatureService(store)
+                sectors = {item.ticker.upper(): item.sector for item in universe}
+                for spec in specs:
+                    if spec.outside:
+                        outside_rows[spec.ticker] = outside_feature_rows(
+                            store, service, spec, as_of_day, sectors
+                        )
+            core, core_source = core_features(bundle, data_dir)
+            frame = prediction_frame(
+                store, specs, as_of_day, registry, horizon, core, outside_rows
+            )
+            status = feature_status_rows(store, specs, as_of_day)
+            if outside_rows:
+                status = pd.concat(
+                    [status, *[
+                        pd.DataFrame(rows).assign(ticker=ticker)
+                        for ticker, rows in outside_rows.items()
+                    ]],
+                    ignore_index=True,
+                )
+            combined = store.read_combined_predictions()
+            pool = _interval_pool(combined, loaded.frame)
+            from stockforecast.features.macro import MACRO_SERIES
+
+            forecasts = make_forecasts(
+                store, bundle, specs, frame, status, registry, pool, core_source,
+                list(MACRO_SERIES), now,
+            )
+            for forecast in forecasts:
+                forecast.checks += _dataset_check(bundle, loaded, combined, forecast)
+                if forecast.status != "OK":
+                    continue
+                inserted, stored = store.log_prediction(log_row(forecast, created_at))
+                forecast.checks.append(
+                    f"prediction_log: added {stored['prediction_id']}"
+                    if inserted
+                    else (
+                        f"prediction_log: already logged as {stored['prediction_id']} (created "
+                        f"{stored['created_at']}, y_total_hat {stored['y_total_hat']:+.6f}, "
+                        f"price_hat {stored['price_hat']:.2f}); no new row"
+                    )
+                )
+    except (PredictError, DatasetError) as error:
+        typer.echo(f"ERROR: {error}", err=True)
+        raise typer.Exit(1) from error
+
+    PREDICTIONS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = f"{created_at:%Y%m%dT%H%M%SZ}"
+    refused = False
+    for forecast in forecasts:
+        typer.echo("")
+        for line in terminal_lines(forecast, horizon):
+            typer.echo(line)
+        base = PREDICTIONS_DIR / f"{stamp}_{forecast.ticker}"
+        base.with_suffix(".md").write_text(markdown(forecast, horizon), encoding="utf-8")
+        base.with_suffix(".json").write_text(
+            json.dumps(forecast.to_json(), indent=2) + "\n", encoding="utf-8"
+        )
+        typer.echo(f"Wrote {base}.md and .json")
+        refused = refused or forecast.status == "REFUSED"
+    if refused:
+        raise typer.Exit(1)

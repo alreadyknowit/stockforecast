@@ -10,6 +10,10 @@ exp(y_total_hat)``. price_hat is a documented approximation: base_close is the
 raw close at base_day and y_total is a log return of the average adjusted close
 over the target week, so dividends paid inside the horizon are not removed.
 
+Disabled modules (``combine.disabled_modules``) keep their column and a weight
+of exactly 0: they are not fit, not eligible, and do not decide which rows or
+dates a part is fit on. Their module predictors are still trained elsewhere.
+
 Constraints: every weight >= 0 and the weights of a part sum to <= 1; the
 remainder ``w_zero`` is the weight of the implicit zero ("no change") forecast.
 
@@ -105,6 +109,11 @@ class PartSpec:
     modules: tuple[str, ...]
     target: str
     level: str  # "stock" (ticker rows) or "regime" (one row per grid date)
+    disabled: tuple[str, ...] = ()
+
+    @property
+    def active(self) -> tuple[str, ...]:
+        return tuple(name for name in self.modules if name not in self.disabled)
 
 
 def part_specs(
@@ -112,17 +121,27 @@ def part_specs(
 ) -> tuple[PartSpec, PartSpec]:
     """The two parts; ``modules`` (optional) keeps only those modules (ablation)."""
     walk = config.walk_forward
+    known = set(STOCK_MODULES) | set(MARKET_MODULES)
     if modules is not None:
-        unknown = set(modules) - set(STOCK_MODULES) - set(MARKET_MODULES)
+        unknown = set(modules) - known
         if unknown:
             raise CombineError(f"unknown combine module(s) {sorted(unknown)}")
+    disabled = set(config.combine.disabled_modules)
+    if disabled - known:
+        raise CombineError(
+            f"combine.disabled_modules has unknown module(s) {sorted(disabled - known)}"
+        )
 
     def keep(names: tuple[str, ...]) -> tuple[str, ...]:
         return names if modules is None else tuple(name for name in names if name in modules)
 
+    def off(names: tuple[str, ...]) -> tuple[str, ...]:
+        return tuple(name for name in names if name in disabled)
+
+    excess, spy = keep(STOCK_MODULES), keep(MARKET_MODULES)
     return (
-        PartSpec(PART_EXCESS, keep(STOCK_MODULES), walk.stock_target, "stock"),
-        PartSpec(PART_SPY, keep(MARKET_MODULES), walk.regime_target, "regime"),
+        PartSpec(PART_EXCESS, excess, walk.stock_target, "stock", off(excess)),
+        PartSpec(PART_SPY, spy, walk.regime_target, "regime", off(spy)),
     )
 
 
@@ -142,6 +161,7 @@ class PartFit:
     train_label_until: pd.Timestamp | None
     status: str
     reason: str | None = None
+    disabled: tuple[str, ...] = ()
 
     @property
     def w_zero(self) -> float:
@@ -164,6 +184,7 @@ class PartFit:
             else pd.Timestamp(self.train_label_until).isoformat(),
             "status": self.status,
             "reason": self.reason,
+            "disabled": list(self.disabled),
         }
 
     @classmethod
@@ -182,6 +203,7 @@ class PartFit:
             train_label_until=None if until is None else pd.Timestamp(until),
             status=data["status"],
             reason=data.get("reason"),
+            disabled=tuple(data.get("disabled", ())),
         )
 
 
@@ -305,23 +327,25 @@ def fit_part(
     """Fit a part's weights at grid date ``fit_date`` from lagged, label-OK rows only."""
     cutoff = pd.Timestamp(grid_as_of(fit_date))
     modules = list(part.modules)
+    active = list(part.active)
     labeled = joined.loc[
         (joined["label_status"] == OK)
         & joined[part.target].notna()
         & (joined["label_available_time"] <= cutoff)
     ]
     present = labeled[modules].notna()
-    informative = labeled.loc[present.any(axis=1)]
+    # Disabled modules never decide which rows are informative.
+    informative = labeled.loc[present[active].any(axis=1)] if active else labeled.iloc[0:0]
     coverage: dict[str, float | None] = {}
     for module in modules:
         coverage[module] = (
             float(present.loc[informative.index, module].mean()) if len(informative) else None
         )
     if len(informative):
-        eligible = [m for m in modules if (coverage[m] or 0.0) >= config.min_module_coverage]
+        eligible = [m for m in active if (coverage[m] or 0.0) >= config.min_module_coverage]
     else:
-        # Nothing to judge coverage on yet: every module keeps its prior weight.
-        eligible = list(modules)
+        # Nothing to judge coverage on yet: every enabled module keeps its prior weight.
+        eligible = list(active)
     fit_rows = (
         informative.loc[informative[eligible].notna().all(axis=1)]
         if eligible
@@ -344,6 +368,7 @@ def fit_part(
         n_dates=n_dates,
         train_label_until=until,
         status=FIT_PRIOR,
+        disabled=part.disabled,
     )
     if not eligible:
         fit.reason = (
@@ -409,8 +434,9 @@ def apply_weights(values: pd.DataFrame, fit: PartFit) -> Applied:
     coverage = (
         available_nonzero / nonzero_total if nonzero_total > 0 else np.full(n, np.nan)
     )
+    enabled = [m for m in fit.modules if m in values and m not in fit.disabled]
     any_present = (
-        values[[m for m in fit.modules if m in values]].notna().any(axis=1).to_numpy()
+        values[enabled].notna().any(axis=1).to_numpy()
         if n
         else np.zeros(0, dtype=bool)
     )
@@ -599,10 +625,11 @@ def run_combine(
     excess_part, spy_part = part_specs(config, modules)
     excess_rows = joined_rows(prepared, module_predictions, excess_part)
     spy_rows = joined_rows(prepared, module_predictions, spy_part)
-    excess_modules, spy_modules = list(excess_part.modules), list(spy_part.modules)
+    spy_modules = list(spy_part.modules)
+    excess_active, spy_active = list(excess_part.active), list(spy_part.active)
     with_prediction = sorted(
-        set(excess_rows.loc[excess_rows[excess_modules].notna().any(axis=1), "grid_date"])
-        | set(spy_rows.loc[spy_rows[spy_modules].notna().any(axis=1), "grid_date"])
+        set(excess_rows.loc[excess_rows[excess_active].notna().any(axis=1), "grid_date"])
+        | set(spy_rows.loc[spy_rows[spy_active].notna().any(axis=1), "grid_date"])
     )
     if not with_prediction:
         raise CombineError(
@@ -638,8 +665,14 @@ def run_combine(
     )
 
 
-def latest_fits(weights: pd.DataFrame) -> dict[str, PartFit]:
-    """Rebuild the latest PartFit of each part from stored combine_weights rows."""
+def latest_fits(
+    weights: pd.DataFrame, disabled: Collection[str] = ()
+) -> dict[str, PartFit]:
+    """Rebuild the latest PartFit of each part from stored combine_weights rows.
+
+    ``disabled`` (combine.disabled_modules) is recorded on the fits; the stored
+    weights of those modules are already 0.
+    """
     if weights.empty:
         raise CombineError("no combine weights stored; run `python -m stockforecast train combine`")
     frame = weights.assign(
@@ -668,7 +701,13 @@ def latest_fits(weights: pd.DataFrame) -> dict[str, PartFit]:
             train_label_until=None if pd.isna(until) else pd.Timestamp(until),
             status=str(first["status"]),
             reason=None if pd.isna(first["reason"]) else str(first["reason"]),
+            disabled=tuple(m for m in last["module"] if m in set(disabled)),
         )
+        if any(result[str(part)].weights.get(m, 0.0) != 0.0 for m in result[str(part)].disabled):
+            raise CombineError(
+                f"stored combine weights give a disabled module of part {part} a non-zero "
+                "weight; rerun `python -m stockforecast train combine`"
+            )
     missing = {PART_EXCESS, PART_SPY} - set(result)
     if missing:
         raise CombineError(f"combine weights lack part(s) {sorted(missing)}")

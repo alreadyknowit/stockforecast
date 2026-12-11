@@ -74,22 +74,7 @@ def lagged_intervals(
     rows to cover (ticker, grid_date, y_total, y_total_hat, weight_coverage,
     integrity_score).
     """
-    usable = pool.loc[
-        pool["phase"].isin(POOL_PHASES)
-        & (pool["label_status"] == "OK")
-        & pool["status"].isin(("OK", "PRIOR"))
-        & pool["y_total"].notna()
-        & pool["y_total_hat"].notna()
-    ]
-    # POSIX seconds: comparable regardless of the frame's datetime resolution.
-    times = np.array(
-        [pd.Timestamp(t).timestamp() for t in pd.to_datetime(usable["label_available_time"],
-                                                             utc=True)],
-        dtype="float64",
-    )
-    residuals = (usable["y_total"] - usable["y_total_hat"]).to_numpy(dtype="float64")
-    order = np.argsort(times, kind="stable")
-    times, residuals = times[order], residuals[order]
+    times, residuals = residual_pool(pool)
     records: list[dict[str, Any]] = []
     cache: dict[Any, np.ndarray] = {}
     for row in targets.itertuples(index=False):
@@ -131,6 +116,70 @@ def lagged_intervals(
     return pd.DataFrame.from_records(records)
 
 
+def residual_pool(pool: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Usable pool residuals and their label times (POSIX seconds), sorted by time."""
+    usable = pool.loc[
+        pool["phase"].isin(POOL_PHASES)
+        & (pool["label_status"] == "OK")
+        & pool["status"].isin(("OK", "PRIOR"))
+        & pool["y_total"].notna()
+        & pool["y_total_hat"].notna()
+    ]
+    # POSIX seconds: comparable regardless of the frame's datetime resolution.
+    times = np.array(
+        [pd.Timestamp(t).timestamp() for t in pd.to_datetime(usable["label_available_time"],
+                                                             utc=True)],
+        dtype="float64",
+    )
+    residuals = (usable["y_total"] - usable["y_total_hat"]).to_numpy(dtype="float64")
+    order = np.argsort(times, kind="stable")
+    return times[order], residuals[order]
+
+
+def forecast_interval(
+    pool: pd.DataFrame,
+    grid_date: Any,
+    y_total_hat: float,
+    weight_coverage: Any,
+    integrity_score: Any,
+    levels: list[float],
+    min_residuals: int,
+    k: float,
+) -> dict[str, Any]:
+    """The interval rule for one new forecast (no realized value needed).
+
+    Returns status, reason, n_residuals, s and, when OK, lower_/upper_<tag> in log-return
+    terms around ``y_total_hat``.
+    """
+    times, residuals = residual_pool(pool)
+    visible = np.searchsorted(times, grid_as_of(grid_date).timestamp(), side="right")
+    lagged = residuals[:visible]
+    product = _float(weight_coverage) * _float(integrity_score)
+    scale = 1.0 if k == 0 else 1.0 + k * (1.0 - product)
+    result: dict[str, Any] = {"n_residuals": int(len(lagged)), "s": scale}
+    if len(lagged) < min_residuals:
+        result.update(
+            status=NO_INTERVAL,
+            reason=f"{len(lagged)} lagged residuals < min_residuals {min_residuals}",
+        )
+        return result
+    if math.isnan(scale):
+        result.update(
+            status=NO_INTERVAL, reason="weight_coverage or integrity_score is NULL (k > 0)"
+        )
+        return result
+    result.update(status=STATUS_OK, reason=None)
+    for level in levels:
+        low_q, high_q = np.quantile(lagged, [(1 - level) / 2, 1 - (1 - level) / 2])
+        result[f"lower_{_tag(level)}"] = float(y_total_hat + scale * low_q)
+        result[f"upper_{_tag(level)}"] = float(y_total_hat + scale * high_q)
+    return result
+
+
+def level_tag(level: float) -> str:
+    return _tag(level)
+
+
 def _tag(level: float) -> str:
     return f"{round(level * 100):02d}"
 
@@ -151,6 +200,9 @@ def pit_histogram(pit: np.ndarray, bins: int) -> list[int]:
 
 __all__ = [
     "BUCKETS",
+    "forecast_interval",
+    "level_tag",
+    "residual_pool",
     "METHOD",
     "NO_INTERVAL",
     "integrity_bucket",

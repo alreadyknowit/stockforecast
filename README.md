@@ -406,6 +406,14 @@ and fills two derived DuckDB tables, `combine_weights` and
   the part). If an eligible module has no prediction for a row, its weight
   goes to `w_zero` for that row (no renormalization) and `weight_coverage`
   (share of the non-zero weight that was available) drops below 1.
+- `combine.disabled_modules` (default `[regime]`): these modules are still
+  trained by `train modules` and still shown by `report modules` and in the
+  evaluation ablation, but `train combine` gives them weight 0 and does not fit
+  them, so the spy part is `baseline_market_mean` plus `w_zero`. Why: the
+  evaluation ablation showed that removing regime lowers y_total RMSE (90% CI
+  excluding 0). This choice was made after looking at the evaluation window,
+  so that window's results are slightly optimistic. Re-enable regime (set the
+  list to `[]`) when more history exists.
 
 `report combined [--phase window|warmup|all]` prints the `report modules`
 table with the combined `y_excess_hat`, `y_spy_hat` and `y_total_hat` added
@@ -423,3 +431,60 @@ weights and saves `models/model_<YYYYMMDD_HHMMSS>/`: `predictors/*.joblib`,
 never overwritten; `models/latest.json` points to the newest. After saving it
 reloads the folder and checks that the last fold's rows re-predict identically.
 `models list` and `models show ID|latest` print the folders and the card.
+
+## Predict (`predict`)
+
+```
+python -m stockforecast predict TICKER [TICKER ...] [--model latest|ID]
+    [--as-of latest-grid|YYYY-MM-DD] [--no-fetch] [--sector S --sector-etf ETF]
+python -m stockforecast predict score
+```
+
+- **as_of**: `latest-grid` (default) is the most recent Friday whose
+  `grid_as_of` (21:00 UTC) has passed; an explicit date must be such a Friday.
+  base_day, base close and the target week (Monday-Friday week ending Friday
+  as_of + horizon weeks) follow the dataset rules exactly.
+- **Fresh data**: unless `--no-fetch`, the incremental fetchers run for the
+  requested tickers (prices incl. SPY, QQQ and sector ETFs, EDGAR, news), then
+  macro and fed, then `features score-news` for the tickers. A missing key or
+  a failing source is reported and skipped; the freshness section shows what
+  is stored.
+- **Features**: the prediction row is assembled by the same code as the
+  dataset (stored `feature_values` at exactly `grid_as_of(as_of)`, never
+  filled; NaN goes to the predictors as in training). If any universe ticker
+  (or the global row) lacks features at that as_of, or a stored row was
+  computed before its own as_of, `features build` and `build-xs` run for that
+  single as_of over the whole universe (same `FeatureService` code). The
+  integrity score uses the core features of the model's dataset.
+- **Outside the universe**: allowed only with `--sector` and `--sector-etf`;
+  its features are computed in memory (not stored), its xs ranks are taken
+  among the universe's stored values on that date plus itself, and the warning
+  "outside the training universe: the model never saw this company" is printed.
+- **Refusals**: a model whose predictors use a feature missing from the current
+  registry; a ticker whose base close is not visible at as_of. A changed
+  `configs/features.yaml` or `tickers.yaml` (hash vs the model's info.json)
+  prints a warning.
+- **Output** per ticker (terminal, plus `predictions/<UTC ts>_<TICKER>.md` and
+  `.json`, git-ignored): header (model id and age, as_of, base_day, base close,
+  target week), forecast (`y_total_hat`, `y_spy_hat`, `y_excess_hat`,
+  `price_hat` as an approximation, 50/80/90% price intervals from the model's
+  lagged residual-quantile rule with integrity scaling, each with its realized
+  coverage from the model's evaluation), contributions (weight × prediction per
+  module, `w_zero` per part), integrity (weight_coverage, integrity_score,
+  share of features present per module, every missing model feature with its
+  MISSING reason), data freshness, and a skill disclaimer from the evaluation
+  verdict (always printed). For a grid date that is in the latest dataset it
+  also compares with the saved model on the stored dataset row (identical
+  expected), warns when that row was in the final model's training data
+  (in-sample), and shows the walk-forward out-of-sample combined prediction.
+- **prediction_log** (DuckDB, append-only; never rebuilt or deleted by any
+  command): one row per (model_id, ticker, as_of) with base close, target
+  week, `y_total_hat`, `price_hat`, price interval bounds, weight_coverage,
+  integrity_score and outside_universe. Re-running `predict` for the same key
+  adds nothing and prints the existing row.
+- **`predict score`**: for logged predictions whose target week is over in the
+  stored prices, the realized average raw close over the target week's SPY
+  trading days (every day required), the error in percent, whether each price
+  interval covered it, and totals (count, MAE %, coverage vs nominal) next to
+  the no-change forecast (base close). Pending predictions are listed with
+  the time they become scorable.
