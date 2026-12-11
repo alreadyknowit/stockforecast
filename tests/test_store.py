@@ -420,10 +420,12 @@ def test_forbidden_value_filling_patterns_are_absent_from_source() -> None:
     forbidden_patterns = ("fillna", "ffill", "bfill", "interpolate", ".pad(", "random")
     # AGENTS.md forbids fabricated or imputed values; only narrow, reviewed exceptions belong here.
     # The walk-forward code passes sklearn's fixed random_state seed (determinism); it
-    # never draws random values into the data.
+    # never draws random values into the data. The evaluation statistics draw seeded
+    # bootstrap resamples and placebo permutations of realized values; nothing is stored.
     allowed_exceptions: dict[str, set[str]] = {
         "train/model_config.py": {"random"},
         "train/walk_forward.py": {"random"},
+        "evaluate/stats.py": {"random"},
     }
     violations: list[str] = []
 

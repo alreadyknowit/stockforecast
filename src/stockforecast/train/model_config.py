@@ -78,6 +78,37 @@ class CombineConfig(BaseModel):
     solver_ftol: float = Field(default=1e-10, gt=0)
 
 
+class EvaluateConfig(BaseModel):
+    """Out-of-sample evaluation report (configs/model.yaml evaluate, Prompt 14 on).
+
+    HAC lag (horizon_weeks - 1) and the bootstrap block length (horizon_weeks)
+    come from the dataset's horizon, not from here.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    bootstrap_resamples: int = Field(default=2000, ge=1)
+    bootstrap_seed: int = 0
+    ci_level: float = Field(default=0.90, gt=0, lt=1)
+    placebo_permutations: int = Field(default=1000, ge=1)
+    placebo_seed: int = 0
+    interval_levels: list[float] = Field(default_factory=lambda: [0.5, 0.8, 0.9])
+    min_residuals: int = Field(default=30, ge=1)
+    integrity_k: float = Field(default=1.0, ge=0)
+    # integrity_score >= high -> high; >= medium -> medium; else low.
+    integrity_high: float = Field(default=0.8, ge=0, le=1)
+    integrity_medium: float = Field(default=0.5, ge=0, le=1)
+    pit_bins: int = Field(default=10, ge=2)
+
+    @model_validator(mode="after")
+    def _check(self) -> EvaluateConfig:
+        if self.integrity_medium > self.integrity_high:
+            raise ValueError("evaluate.integrity_medium must not exceed integrity_high")
+        if any(not 0 < level < 1 for level in self.interval_levels):
+            raise ValueError("evaluate.interval_levels must lie strictly between 0 and 1")
+        return self
+
+
 class ModelConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -87,6 +118,7 @@ class ModelConfig(BaseModel):
     predictor: PredictorConfig = Field(default_factory=PredictorConfig)
     explain: ExplainConfig = Field(default_factory=ExplainConfig)
     combine: CombineConfig = Field(default_factory=CombineConfig)
+    evaluate: EvaluateConfig = Field(default_factory=EvaluateConfig)
 
 
 def load_model_config(config_dir: Path | str | None = None) -> ModelConfig:
@@ -143,6 +175,7 @@ def feature_groups(
 
 __all__ = [
     "CombineConfig",
+    "EvaluateConfig",
     "ExplainConfig",
     "ModelConfig",
     "PredictorConfig",

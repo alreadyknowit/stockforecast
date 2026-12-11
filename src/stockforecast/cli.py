@@ -1,5 +1,6 @@
 """Command line interface for stockforecast."""
 
+import json
 import math
 import shutil
 import tempfile
@@ -2874,6 +2875,147 @@ def models_list() -> None:
         )
 
 
+# --------------------------------------------------------------------------- evaluation
+
+
+def _realized_raw_prices(data_dir: Path, rows: pd.DataFrame) -> pd.DataFrame:
+    """Realized target-week average raw close per scored row (stored prices, as-of layer).
+
+    Every target day must have a stored close; otherwise the value is NULL with a reason.
+    """
+    records: list[dict[str, object]] = []
+    with Store(data_dir, read_only=True) as store:
+        cutoff = latest_available_time(store, "global", "price_daily", "SPY", "close")
+        for ticker, group in rows.groupby("ticker", sort=True):
+            closes: dict[date, float] = {}
+            if cutoff is not None:
+                visible = AsOfPanel(store, "ticker", "price_daily", str(ticker)).at(cutoff)
+                for item in visible.loc[visible["field"].eq("close")].itertuples(index=False):
+                    if item.value_num is not None and not pd.isna(item.value_num):
+                        closes[pd.Timestamp(item.event_time).date()] = float(item.value_num)
+            for row in group.itertuples(index=False):
+                raw_days = row.target_days if row.target_days is not None else []
+                days = [pd.Timestamp(day).date() for day in raw_days]
+                missing = [day for day in days if day not in closes]
+                value = None
+                reason = None
+                if not days:
+                    reason = "no target days"
+                elif missing:
+                    reason = f"no stored close on {missing[0]}"
+                else:
+                    value = sum(closes[day] for day in days) / len(days)
+                records.append(
+                    {
+                        "ticker": ticker,
+                        "grid_date": row.grid_date,
+                        "realized_avg_raw_close": value,
+                        "raw_reason": reason,
+                    }
+                )
+    frame = pd.DataFrame.from_records(
+        records, columns=["ticker", "grid_date", "realized_avg_raw_close", "raw_reason"]
+    )
+    frame["realized_avg_raw_close"] = frame["realized_avg_raw_close"].astype("float64")
+    return frame
+
+
+@report_app.command("eval")
+def report_eval(
+    model: str | None = typer.Option(
+        None, "--model", help="Model id or 'latest': also copy report.md there as eval.md."
+    ),
+) -> None:
+    """Out-of-sample evaluation: baselines, cross-sectional skill, ablation, calibration."""
+    from stockforecast.evaluate.eval_report import (
+        build_eval_report,
+        render_markdown,
+        render_terminal,
+        scored_rows,
+        write_tables,
+    )
+    from stockforecast.models.registry import (
+        EVAL_FILE,
+        MODELS_DIR,
+        ModelRegistryError,
+        attach_eval,
+        resolve,
+    )
+    from stockforecast.train.combine import CombineError
+
+    model_path = None
+    if model is not None:
+        try:
+            model_path = resolve(MODELS_DIR, model)
+        except ModelRegistryError as error:
+            typer.echo(f"ERROR: {error}", err=True)
+            raise typer.Exit(1) from error
+    resolved = load_settings()
+    data_dir = _store_dir_or_fail(resolved)
+    loaded = _load_dataset_or_fail(data_dir)
+    model_config = load_model_config()
+    predictions, _, combined = _read_derived(data_dir)
+    if combined.empty or predictions.empty:
+        typer.echo(
+            "No combined or module predictions stored; run `train modules --all` and "
+            "`train combine` first."
+        )
+        raise typer.Exit(1)
+    build_id = loaded.paths["dataset"].stem
+    raw_prices = _realized_raw_prices(data_dir, scored_rows(combined, loaded.frame))
+    try:
+        report = build_eval_report(
+            loaded.frame,
+            predictions,
+            combined,
+            model_config,
+            int(loaded.manifest["horizon_weeks"]),
+            int(load_feature_config()["xs"]["min_universe"]),
+            build_id,
+            raw_prices=raw_prices,
+        )
+    except CombineError as error:
+        typer.echo(f"ERROR (ablation refit): {error}", err=True)
+        raise typer.Exit(1) from error
+    created_at = datetime.now(timezone.utc).replace(microsecond=0)
+    eval_id = f"eval_{created_at:%Y%m%dT%H%M%SZ}"
+    folder = PROJECT_ROOT / "reports" / eval_id
+    folder.mkdir(parents=True, exist_ok=False)
+    title = f"Evaluation report {eval_id}"
+    markdown = render_markdown(report, title)
+    header = [
+        f"- Created at: {created_at.isoformat()}",
+        f"- Dataset: {loaded.paths['dataset'].name}",
+        f"- Model: {model_path.name if model_path else 'none (store tables only)'}",
+        "",
+    ]
+    markdown = markdown.replace("\n## Verdict", "\n" + "\n".join(header) + "\n## Verdict", 1)
+    (folder / "report.md").write_text(markdown, encoding="utf-8")
+    written = write_tables(report, folder)
+    for line in render_terminal(report):
+        typer.echo(line)
+    typer.echo("")
+    typer.echo(f"Wrote {folder}")
+    typer.echo("  report.md, " + ", ".join(written))
+    if report.banner:
+        typer.echo("  (CSV files start with a '# UNIVERSE TOO SMALL' comment line; read them "
+                   "with pandas.read_csv(path, comment='#'))")
+    if model_path is not None:
+        attach_eval(
+            model_path,
+            eval_id,
+            markdown,
+            report.interval_rule,
+            {"eval_id": eval_id, "created_at": created_at.isoformat(), **report.summary,
+             "verdict": report.verdict},
+        )
+        typer.echo(
+            f"Copied report.md to {model_path / EVAL_FILE}; info.json: eval_id {eval_id} and "
+            f"the interval rule ({report.interval_rule['method']}, k "
+            f"{report.interval_rule['k']:g}). Predictors and weights unchanged."
+        )
+
+
 @models_app.command("show")
 def models_show(
     identifier: str = typer.Argument(..., metavar="ID", help="Model folder name or 'latest'."),
@@ -2888,6 +3030,16 @@ def models_show(
         raise typer.Exit(1) from error
     typer.echo(f"Folder: {path}")
     typer.echo("Files: " + ", ".join(sorted(item.name for item in path.iterdir())))
+    info_path = path / "info.json"
+    info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.is_file() else {}
+    if info.get("eval_id"):
+        rule = info.get("intervals", {})
+        typer.echo(
+            f"Evaluation: {info['eval_id']} (eval.md); intervals: {rule.get('method')}, "
+            f"k {rule.get('k')}, min_residuals {rule.get('min_residuals')}"
+        )
+    else:
+        typer.echo("Evaluation: none (run `report eval --model <id>`)")
     typer.echo("")
     typer.echo((path / "model_card.md").read_text(encoding="utf-8"))
 

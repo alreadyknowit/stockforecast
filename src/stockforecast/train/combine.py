@@ -25,6 +25,7 @@ This module only works on the frames it is given; it never opens the store.
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -106,11 +107,22 @@ class PartSpec:
     level: str  # "stock" (ticker rows) or "regime" (one row per grid date)
 
 
-def part_specs(config: ModelConfig) -> tuple[PartSpec, PartSpec]:
+def part_specs(
+    config: ModelConfig, modules: Collection[str] | None = None
+) -> tuple[PartSpec, PartSpec]:
+    """The two parts; ``modules`` (optional) keeps only those modules (ablation)."""
     walk = config.walk_forward
+    if modules is not None:
+        unknown = set(modules) - set(STOCK_MODULES) - set(MARKET_MODULES)
+        if unknown:
+            raise CombineError(f"unknown combine module(s) {sorted(unknown)}")
+
+    def keep(names: tuple[str, ...]) -> tuple[str, ...]:
+        return names if modules is None else tuple(name for name in names if name in modules)
+
     return (
-        PartSpec(PART_EXCESS, STOCK_MODULES, walk.stock_target, "stock"),
-        PartSpec(PART_SPY, MARKET_MODULES, walk.regime_target, "regime"),
+        PartSpec(PART_EXCESS, keep(STOCK_MODULES), walk.stock_target, "stock"),
+        PartSpec(PART_SPY, keep(MARKET_MODULES), walk.regime_target, "regime"),
     )
 
 
@@ -576,15 +588,21 @@ def run_combine(
     module_predictions: pd.DataFrame,
     config: ModelConfig,
     build_id: str,
+    modules: Collection[str] | None = None,
 ) -> CombineResult:
-    """Fit lagged weights on the grid schedule and combine every dataset row."""
+    """Fit lagged weights on the grid schedule and combine every dataset row.
+
+    ``modules`` restricts both parts to a subset of STOCK_MODULES / MARKET_MODULES
+    (ablation, Prompt 14); None uses every module.
+    """
     prepared = prepare_frame(dataset)
-    excess_part, spy_part = part_specs(config)
+    excess_part, spy_part = part_specs(config, modules)
     excess_rows = joined_rows(prepared, module_predictions, excess_part)
     spy_rows = joined_rows(prepared, module_predictions, spy_part)
+    excess_modules, spy_modules = list(excess_part.modules), list(spy_part.modules)
     with_prediction = sorted(
-        set(excess_rows.loc[excess_rows[list(STOCK_MODULES)].notna().any(axis=1), "grid_date"])
-        | set(spy_rows.loc[spy_rows[list(MARKET_MODULES)].notna().any(axis=1), "grid_date"])
+        set(excess_rows.loc[excess_rows[excess_modules].notna().any(axis=1), "grid_date"])
+        | set(spy_rows.loc[spy_rows[spy_modules].notna().any(axis=1), "grid_date"])
     )
     if not with_prediction:
         raise CombineError(
@@ -596,7 +614,7 @@ def run_combine(
     for day in schedule:
         fits[(PART_EXCESS, day)] = fit_part(excess_rows, excess_part, day, config.combine)
         fits[(PART_SPY, day)] = fit_part(spy_rows, spy_part, day, config.combine)
-    market = spy_rows.set_index("grid_date")[list(MARKET_MODULES)]
+    market = spy_rows.set_index("grid_date")[spy_modules]
     records: list[dict[str, Any]] = []
     fold_of = excess_rows["grid_date"].map(lambda day: fold_for(schedule, day))
     for fit_date, block in excess_rows.groupby(fold_of, sort=True, dropna=False):

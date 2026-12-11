@@ -29,17 +29,8 @@ run() {
 
   ruff check .
   pytest
-  python -m stockforecast features list
-  python -m stockforecast features events-show AAPL --since 2025-06-01
-  python -m stockforecast features score-news --tickers AAPL
-  python -m stockforecast features score-news --tickers AAPL
-  python -m stockforecast features build --tickers AAPL
-  python -m stockforecast features coverage --tickers AAPL
-  python -m stockforecast features explain AAPL --date 2026-11-06 --feature earnings_reaction_abn
-  python -m stockforecast features explain AAPL --date 2026-11-03T21:00:00Z --feature earnings_reaction_abn
-  python -m stockforecast features explain AAPL --date 2026-06-26 --feature news_tone_4w
-  python -m stockforecast features explain AAPL --date 2026-01-02 --feature news_tone_4w
-  python -m stockforecast features leak-check AAPL --date 2026-06-26
+  python -m stockforecast report eval --model latest
+  python -m stockforecast models show latest
 
   echo "=================================================="
   if [ ${#FAILED[@]} -eq 0 ]; then
