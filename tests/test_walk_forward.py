@@ -239,3 +239,27 @@ def test_store_replaces_module_predictions(tmp_path: Path) -> None:
         stored = store.read_module_predictions()
     assert len(stored) == len(preds)
     assert stored["ticker"].isna().sum() == preds["ticker"].isna().sum()
+
+
+def test_date_level_jobs_use_only_min_train_dates() -> None:
+    # 42 grid weeks with 12-week labels: by the last date 30 dates are labeled.
+    frame = _fixture_frame(n_tickers=2, n_weeks=HORIZON + 30)
+    config = _config(min_train_dates=26, min_train_rows=100)
+    preds = _run(frame, ["regime", "baseline_market_mean"], config).predictions
+    last = preds.loc[preds["grid_date"] == preds["grid_date"].max()]
+    assert (last["status"] == "OK").all()
+    assert set(last["n_train_dates"]) == {30}
+    assert set(last["n_train_rows"]) == {30}  # one row per date, below min_train_rows
+    early = preds.loc[preds["status"] == "SKIPPED", "reason"]
+    assert early.str.contains("date-level, min_train_rows not applied").all()
+
+
+def test_pooled_stock_jobs_still_need_min_train_rows() -> None:
+    frame = _fixture_frame(n_tickers=2, n_weeks=HORIZON + 30)
+    config = _config(min_train_dates=26, min_train_rows=100)
+    preds = _run(frame, ["price"], config).predictions
+    assert (preds["status"] == "SKIPPED").all()
+    last = preds.loc[preds["grid_date"] == preds["grid_date"].max()]
+    assert set(last["n_train_dates"]) == {30}
+    assert set(last["n_train_rows"]) == {60}
+    assert last["reason"].str.contains(r"60 rows \(min 100\)").all()

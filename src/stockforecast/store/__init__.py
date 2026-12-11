@@ -16,7 +16,10 @@ import duckdb
 import pandas as pd
 
 SCOPES = {"global", "sector", "ticker"}
-STATUSES = {"OK", "MISSING", "ERROR"}
+# TRUNCATED: rows were stored but the provider capped the response, so the
+# range is known to be incomplete. It is not refetched (the cap would repeat).
+STATUSES = {"OK", "MISSING", "ERROR", "TRUNCATED"}
+REASON_REQUIRED_STATUSES = {"MISSING", "ERROR", "TRUNCATED"}
 OBSERVATION_COLUMNS = (
     "scope",
     "dataset",
@@ -53,7 +56,7 @@ CREATE TABLE IF NOT EXISTS coverage (
     source VARCHAR NOT NULL,
     range_start DATE NOT NULL,
     range_end DATE NOT NULL,
-    status VARCHAR NOT NULL CHECK (status IN ('OK', 'MISSING', 'ERROR')),
+    status VARCHAR NOT NULL CHECK (status IN ('OK', 'MISSING', 'ERROR', 'TRUNCATED')),
     reason VARCHAR,
     row_count BIGINT NOT NULL,
     fetched_at TIMESTAMP NOT NULL,
@@ -292,6 +295,7 @@ class Store:
         }
         if "observation_id" not in columns:
             self._migrate_observations()
+        self._migrate_coverage_statuses()
         self.connection.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS observations_natural_key "
             "ON observations (scope, dataset, key, field, event_time, available_time)"
@@ -332,6 +336,36 @@ class Store:
             )
         self.connection.execute("DROP TABLE observations")
         self.connection.execute("ALTER TABLE observations_new RENAME TO observations")
+
+    def _migrate_coverage_statuses(self) -> None:
+        """Widen an older coverage CHECK constraint to allow TRUNCATED.
+
+        DuckDB cannot alter a CHECK constraint, so the ledger table is rebuilt
+        with every row copied unchanged. Observations are not touched.
+        """
+        sql = self.connection.execute(
+            "SELECT sql FROM duckdb_tables() WHERE table_name = 'coverage'"
+        ).fetchone()
+        if sql is None or "TRUNCATED" in str(sql[0]):
+            return
+        create = _SCHEMA.split("CREATE TABLE IF NOT EXISTS coverage", 1)[1].split(";", 1)[0]
+        self.connection.execute("BEGIN TRANSACTION")
+        try:
+            self.connection.execute("CREATE TABLE coverage_new" + create)
+            self.connection.execute(
+                """
+                INSERT INTO coverage_new
+                SELECT scope, dataset, key, source, range_start, range_end, status, reason,
+                       row_count, fetched_at, run_id
+                FROM coverage
+                """
+            )
+            self.connection.execute("DROP TABLE coverage")
+            self.connection.execute("ALTER TABLE coverage_new RENAME TO coverage")
+            self.connection.execute("COMMIT")
+        except Exception:
+            self.connection.execute("ROLLBACK")
+            raise
 
     @staticmethod
     def _observation_id(identity: tuple[Any, ...]) -> str:
@@ -557,7 +591,7 @@ class Store:
         normalized_status = status.upper() if isinstance(status, str) else ""
         if normalized_status not in STATUSES:
             raise ValueError(f"status must be one of {', '.join(sorted(STATUSES))}")
-        if normalized_status in {"MISSING", "ERROR"} and (
+        if normalized_status in REASON_REQUIRED_STATUSES and (
             not isinstance(reason, str) or not reason.strip()
         ):
             raise ValueError(f"reason is required when status is {normalized_status}")
@@ -717,7 +751,12 @@ class Store:
             end = next_start - timedelta(days=1)
             active = [row for row in clipped if row[0] <= start and row[1] >= end]
             statuses = {row[2] for row in active}
-            if "OK" in statuses:
+            if "TRUNCATED" in statuses:
+                # Rows exist but the provider capped the response: known incomplete.
+                status = "TRUNCATED"
+                reasons = sorted({row[3] for row in active if row[2] == status and row[3]})
+                reason = "; ".join(reasons) or None
+            elif "OK" in statuses:
                 status = "OK"
                 reason = None
             elif "ERROR" in statuses:

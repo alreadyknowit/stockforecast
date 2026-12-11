@@ -65,6 +65,7 @@ from stockforecast.ingest.fred import (
     FRED_DATASET,
     FredClient,
     fetch_macro,
+    fred_today,
     load_macro_series,
     macro_list,
     macro_range,
@@ -75,10 +76,12 @@ from stockforecast.ingest.news import (
     beyond_history_limit,
     fetch_news,
     history_limit_reason,
+    mark_truncated_news_days,
     missing_news_windows,
     month_starts,
     monthly_article_counts,
     news_wanted_range,
+    one_day_window_counts,
     stored_articles,
 )
 from stockforecast.ingest.prices import YahooPriceClient, fetch_prices
@@ -346,7 +349,7 @@ def fetch_macro_command(
     api_key = _require_fred_key(config)
     configured = load_macro_series()
     selected = _selected_macro_series(configured, series_filter)
-    today = date.today()
+    today = fred_today()  # FRED's date (America/Chicago), never the local date
     start, end = macro_range(
         today,
         config.settings.warmup_weeks,
@@ -667,6 +670,8 @@ def _print_edgar_summaries(summaries: list[object]) -> None:
             f"configured tags found={summary.distinct_tags}/{summary.configured_tag_count}, "
             f"filings written={summary.filings_written}, key conflicts={summary.key_conflicts}"
         )
+        if len(summary.ciks) > 1:
+            typer.echo(f"  CIKs read: {', '.join(summary.ciks)}")
         if summary.filings_by_form:
             counts = ", ".join(
                 f"{form}={count}" for form, count in sorted(summary.filings_by_form.items())
@@ -719,6 +724,7 @@ def _print_news_summaries(summaries: list[object]) -> None:
             f"articles written={summary.articles_written}, "
             f"windows MISSING={summary.windows_missing}, "
             f"windows ERROR={summary.windows_error}, "
+            f"windows TRUNCATED={summary.windows_truncated}, "
             f"earliest={earliest}, latest={latest}, skipped items={summary.skipped_items}, "
             f"key conflicts={summary.key_conflicts}"
         )
@@ -797,6 +803,7 @@ def fetch_news_command(
             retry_missing=retry_missing,
             max_history_days=config.settings.news_max_history_days,
             progress=ProgressPrinter(len(selected), "articles written", typer.echo),
+            per_request_cap=config.settings.news_per_request_cap,
         )
     _print_news_summaries(summaries)
 
@@ -911,6 +918,16 @@ def fetch_edgar_command(
                 if not any(ranges_by_dataset.values()):
                     typer.echo(f"ticker/{ticker}: no ranges would be fetched")
                     continue
+                listed = next(
+                    (item.ciks for item in config.tickers if item.ticker.upper() == ticker), []
+                )
+                if listed:
+                    typer.echo(f"ticker/{ticker} CIKs {', '.join(listed)}: WOULD GET submissions")
+                    if ranges_by_dataset[FACT_DATASET]:
+                        typer.echo(
+                            f"  WOULD GET companyfacts for {ranges_by_dataset[FACT_DATASET]}"
+                        )
+                    continue
                 if cache is not None and ticker not in cache:
                     typer.echo(
                         f"ticker/{ticker}: MISSING ticker not found in SEC company list "
@@ -955,6 +972,7 @@ def fetch_edgar_command(
             client,
             retry_missing=retry_missing,
             progress=ProgressPrinter(len(selected), "facts+filings written", typer.echo),
+            cik_lists={item.ticker.upper(): item.ciks for item in config.tickers if item.ciks},
         )
     _print_edgar_summaries(summaries)
 
@@ -1157,6 +1175,44 @@ def store_purge_coverage(
     typer.echo(f"Deleted {deleted} coverage {row_label} for dataset {dataset}.")
 
 
+@store_app.command("mark-news-truncated")
+def store_mark_news_truncated(
+    cap: int | None = typer.Option(
+        None, "--cap", help="Per-request item cap (default: settings news_per_request_cap)."
+    ),
+    yes: bool = typer.Option(False, "--yes", help="Write the ledger rows (default: dry run)."),
+) -> None:
+    """One-off: add TRUNCATED ledger rows for one-day news windows that hit the cap.
+
+    Only coverage rows are added; observations are untouched.
+    """
+    config = load_settings()
+    limit = cap if cap is not None else config.settings.news_per_request_cap
+    with Store(config.settings.data_dir) as store:
+        counts = one_day_window_counts(store)
+        result = mark_truncated_news_days(store, limit, apply=yes)
+    typer.echo(
+        f"One-day OK news windows: {len(counts)}; maximum stored count "
+        f"{result.max_count} (seen {result.max_frequency} times)"
+    )
+    if not counts.empty:
+        top = counts["row_count"].value_counts().sort_index(ascending=False).head(8)
+        typer.echo(
+            "Largest counts (count: days): "
+            + ", ".join(f"{int(k)}: {int(v)}" for k, v in top.items())
+        )
+    if result.max_count is not None and result.max_count != limit:
+        typer.echo(f"WARNING: maximum stored count {result.max_count} differs from cap {limit}")
+    typer.echo(f"Days with count >= cap {limit}: {result.candidates}")
+    for key, day, count in result.days:
+        typer.echo(f"  {key} {day}: {count}")
+    verb = "Added" if yes else "Would add"
+    typer.echo(
+        f"{verb} {result.added} TRUNCATED ledger rows ({result.already} already TRUNCATED)."
+        + ("" if yes else " Pass --yes to write.")
+    )
+
+
 @store_app.command("purge-observations")
 def store_purge_observations(
     dataset: str = typer.Option(..., "--dataset"),
@@ -1181,13 +1237,19 @@ def report_coverage(
     scope: str | None = typer.Option(None, "--scope", help="Filter by scope."),
     dataset: str | None = typer.Option(None, "--dataset", help="Filter by dataset."),
     key: str | None = typer.Option(None, "--key", help="Filter by key."),
-    status: str | None = typer.Option(None, "--status", help="Filter by OK, MISSING, or ERROR."),
+    status: str | None = typer.Option(
+        None, "--status", help="Filter by OK, MISSING, ERROR, or TRUNCATED."
+    ),
     csv_path: Path | None = typer.Option(None, "--csv", help="Also write the report to this CSV."),
 ) -> None:
     """Print merged coverage-ledger ranges."""
     normalized_status = status.upper() if status is not None else None
-    if normalized_status is not None and normalized_status not in {"OK", "MISSING", "ERROR"}:
-        raise typer.BadParameter("status must be OK, MISSING, or ERROR", param_hint="--status")
+    if normalized_status is not None and normalized_status not in {
+        "OK", "MISSING", "ERROR", "TRUNCATED"
+    }:
+        raise typer.BadParameter(
+            "status must be OK, MISSING, ERROR, or TRUNCATED", param_hint="--status"
+        )
 
     data_dir = load_settings().settings.data_dir
     with Store(data_dir) as store:

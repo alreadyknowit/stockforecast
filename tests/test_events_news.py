@@ -356,6 +356,41 @@ def test_news_features_hand_checked_and_unscored_items_make_tone_null(tmp_path: 
     assert len(values["news_tone_4w"].details["most_extreme_relevant_headlines"]) == 10
 
 
+def test_truncated_day_nulls_counts_and_shares_but_not_tone(tmp_path: Path) -> None:
+    as_of = _utc(date(2026, 6, 26))
+    with _news_store(tmp_path, date(2026, 1, 1), 200, date(2025, 12, 1)) as store:
+        score_news(store, "AAPL", FakeScorer(), SETTINGS)
+        reason = "provider returned 250 items, the per-request maximum; the day is incomplete"
+        # Inside the 4-week and 13-week windows, outside the 1-week window.
+        _ledger(store, "news_company", "AAPL", date(2026, 6, 10), date(2026, 6, 10),
+                "TRUNCATED", reason)
+        values = _news_values(store, as_of)
+    note = f"window contains TRUNCATED day(s) for AAPL: 2026-06-10 ({reason})"
+    assert values["news_relevant_share_4w"].status == "MISSING"
+    assert values["news_relevant_share_4w"].reason == note
+    assert values["news_volume_ratio_1w_13w"].status == "MISSING"
+    assert values["news_volume_ratio_1w_13w"].reason == note
+    # The 1-week window has no TRUNCATED day, so the count stays computed.
+    assert values["news_count_1w"].status == "OK" and values["news_count_1w"].value == 14
+    for name in ("news_tone_4w", "news_neg_share_4w", "news_tone_chg_1w_13w"):
+        assert values[name].status == "OK", name
+        assert values[name].details["truncation"] == note
+    assert "truncation" not in values["news_tone_1w"].details
+
+
+def test_truncated_day_in_the_short_window_nulls_the_count(tmp_path: Path) -> None:
+    as_of = _utc(date(2026, 6, 26))
+    with _news_store(tmp_path, date(2026, 1, 1), 200, date(2025, 12, 1)) as store:
+        score_news(store, "AAPL", FakeScorer(), SETTINGS)
+        _ledger(store, "news_company", "AAPL", date(2026, 6, 24), date(2026, 6, 24),
+                "TRUNCATED", "provider returned 250 items")
+        values = _news_values(store, as_of)
+    assert values["news_count_1w"].status == "MISSING"
+    assert "TRUNCATED day(s) for AAPL: 2026-06-24" in values["news_count_1w"].reason
+    assert values["news_tone_1w"].status == "OK"
+    assert "2026-06-24" in values["news_tone_1w"].details["truncation"]
+
+
 # --------------------------------------------------------------------------- leak check
 
 

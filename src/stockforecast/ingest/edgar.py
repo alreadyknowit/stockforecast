@@ -159,6 +159,7 @@ class EdgarTickerSummary:
     missing: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     nothing_to_fetch: bool = False
+    ciks: list[str] = field(default_factory=list)
 
 
 def load_concepts(path: Path | str | None = None) -> list[str]:
@@ -447,6 +448,25 @@ def _filing_observations(
     return rows
 
 
+def _is_not_found(error: Exception) -> bool:
+    response = getattr(error, "response", None)
+    return response is not None and int(getattr(response, "status_code", 0)) == 404
+
+
+def _label(cik: str, several: bool, message: str) -> str:
+    return f"CIK {cik}: {message}" if several else message
+
+
+def ticker_ciks(
+    ticker: str, ciks: dict[str, str], cik_lists: dict[str, list[str]] | None
+) -> list[str]:
+    """CIKs to read for a ticker: its configured ``ciks`` list, else the SEC map entry."""
+    listed = (cik_lists or {}).get(ticker)
+    if listed:
+        return [str(cik).zfill(10) for cik in listed]
+    return [ciks[ticker]] if ticker in ciks else []
+
+
 def _within_ranges(row: dict[str, Any], ranges: list[tuple[date, date]]) -> bool:
     available_day = row["available_time"].date()
     return any(start <= available_day <= end for start, end in ranges)
@@ -504,10 +524,16 @@ def fetch_edgar(
     client: EdgarClient,
     retry_missing: bool = False,
     progress: Callable[[str, int], None] | None = None,
+    cik_lists: dict[str, list[str]] | None = None,
 ) -> list[EdgarTickerSummary]:
     """Fetch submissions before companyfacts for every ticker with uncovered dates.
 
-    ``progress(ticker, facts + filings written)`` is called once per ticker.
+    ``cik_lists`` maps a ticker to its configured CIKs (current first, then
+    predecessors after a change of SEC registrant). Facts and filings of every
+    listed CIK are stored under the ticker with their own available_time; the
+    same fact under two CIKs keeps both rows when their keys differ, and the
+    as-of rules pick the visible one. ``progress(ticker, facts + filings
+    written)`` is called once per ticker.
     """
 
     def report(summary: EdgarTickerSummary) -> None:
@@ -569,7 +595,9 @@ def fetch_edgar(
                 summaries.append(summary)
                 report(summary)
                 continue
-            if ticker not in ciks:
+            cik_list = ticker_ciks(ticker, ciks, cik_lists)
+            summary.ciks = cik_list
+            if not cik_list:
                 reason = "ticker not found in SEC company list"
                 summary.missing.append(reason)
                 for dataset, ranges, source in (
@@ -589,14 +617,21 @@ def fetch_edgar(
                 report(summary)
                 continue
 
-            cik = ciks[ticker]
+            several = len(cik_list) > 1
             submissions: list[dict[str, Any]] = []
-            submissions_error: str | None = None
-            try:
-                submission_payload = client.get_submissions(cik)
-                submissions = submissions_filings(submission_payload, client, wanted_start)
-            except Exception as error:
-                submissions_error = str(error)
+            submission_errors: list[str] = []
+            seen_filings: set[tuple[str, str]] = set()
+            for cik in cik_list:
+                try:
+                    submission_payload = client.get_submissions(cik)
+                    for filing in submissions_filings(submission_payload, client, wanted_start):
+                        identity = (filing["accession"], filing["form"])
+                        if identity not in seen_filings:
+                            seen_filings.add(identity)
+                            submissions.append(filing)
+                except Exception as error:
+                    submission_errors.append(_label(cik, several, str(error)))
+            submissions_error = "; ".join(submission_errors) or None
 
             filing_rows = _filing_observations(submissions, ticker, datetime.now(timezone.utc))
             acceptance_by_accession = {
@@ -624,20 +659,28 @@ def fetch_edgar(
                 }
 
             if fact_ranges:
-                facts_error: str | None = None
+                fact_errors: list[str] = []
                 fact_rows: list[dict[str, Any]] = []
                 found_tags: set[str] = set()
-                try:
-                    companyfacts = client.get_company_facts(cik)
-                    fact_rows, found_tags = _fact_observations(
-                        companyfacts,
-                        ticker,
-                        concepts,
-                        acceptance_by_accession,
-                        datetime.now(timezone.utc),
-                    )
-                except Exception as error:
-                    facts_error = str(error)
+                for cik in cik_list:
+                    try:
+                        companyfacts = client.get_company_facts(cik)
+                        cik_rows, cik_tags = _fact_observations(
+                            companyfacts,
+                            ticker,
+                            concepts,
+                            acceptance_by_accession,
+                            datetime.now(timezone.utc),
+                        )
+                    except Exception as error:
+                        if several and _is_not_found(error):
+                            # A new registrant may have no XBRL facts yet.
+                            continue
+                        fact_errors.append(_label(cik, several, str(error)))
+                        continue
+                    fact_rows.extend(cik_rows)
+                    found_tags |= cik_tags
+                facts_error = "; ".join(fact_errors) or None
                 summary.distinct_tags = len(found_tags)
                 range_rows = [row for row in fact_rows if _within_ranges(row, fact_ranges)]
                 if facts_error:

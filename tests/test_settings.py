@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from stockforecast.settings import load_settings
+import pytest
+
+from stockforecast.settings import TickerConfig, load_settings
 
 
 def test_settings_load_and_mask_secrets(tmp_path: Path, monkeypatch) -> None:
@@ -25,3 +27,15 @@ def test_settings_load_and_mask_secrets(tmp_path: Path, monkeypatch) -> None:
     assert resolved.secrets["FRED_API_KEY"] is not None
     assert resolved.public_settings()["FRED_API_KEY"] == "set"
     assert "secret-value" not in display
+
+
+def test_ticker_ciks_are_normalized_to_ten_digits() -> None:
+    item = TickerConfig.model_validate(
+        {"ticker": "XOM", "sector": "Energy", "sector_etf": "XLE", "ciks": ["2115436", 34088]}
+    )
+    assert item.ciks == ["0002115436", "0000034088"]
+    assert TickerConfig(ticker="AAPL", sector="Technology", sector_etf="XLK").ciks == []
+    with pytest.raises(ValueError):
+        TickerConfig.model_validate(
+            {"ticker": "X", "sector": "s", "sector_etf": "XLB", "ciks": ["abc"]}
+        )

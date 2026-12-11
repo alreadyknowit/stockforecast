@@ -6,7 +6,10 @@ Schedule (see configs/model.yaml ``walk_forward``):
 - The training set at a date R holds the rows with label_status OK, a non-NULL
   target and ``label_available_time <= grid_as_of(R)``; nothing else.
 - The first retrain date is the first grid Friday whose training set has at
-  least ``min_train_dates`` distinct grid dates and ``min_train_rows`` rows.
+  least ``min_train_dates`` distinct label dates and, for pooled stock jobs
+  only, ``min_train_rows`` rows. Date-level jobs (the regime group and the
+  date-level baselines) have one row per grid date, so only
+  ``min_train_dates`` applies to them.
   Later retrains follow every ``retrain_every_weeks`` grid weeks. A prediction
   for T uses the model of the latest retrain date R <= T, so a model trained at
   R only predicts rows with grid_date >= R.
@@ -199,18 +202,34 @@ def training_set_until(rows: pd.DataFrame, target: str, cutoff: datetime) -> Tra
     return TrainingSet(cutoff=cutoff, rows=rows.loc[mask])
 
 
-def minimum_reason(train: TrainingSet, min_dates: int, min_rows: int) -> str | None:
-    """Reason the training set is below the minimums, or None when it meets both."""
-    if train.n_dates >= min_dates and train.n_rows >= min_rows:
+def minimum_reason(train: TrainingSet, min_dates: int, min_rows: int | None) -> str | None:
+    """Reason the training set is below the minimums, or None when it meets them.
+
+    ``min_rows`` None means a date-level job: only the distinct label dates count.
+    """
+    if train.n_dates >= min_dates and (min_rows is None or train.n_rows >= min_rows):
         return None
+    if min_rows is None:
+        return (
+            f"not enough training data at {train.cutoff:%Y-%m-%d}: {train.n_dates} distinct "
+            f"label dates (min {min_dates}; date-level, min_train_rows not applied)"
+        )
     return (
         f"not enough training data at {train.cutoff:%Y-%m-%d}: {train.n_dates} distinct "
         f"grid dates (min {min_dates}), {train.n_rows} rows (min {min_rows})"
     )
 
 
+def level_minimums(level: str, config: ModelConfig) -> tuple[int, int | None]:
+    """(min_dates, min_rows) for a job level: min_train_rows only for pooled stock jobs."""
+    walk = config.walk_forward
+    if level == "stock":
+        return walk.min_train_dates, walk.min_train_rows
+    return walk.min_train_dates, None
+
+
 def retrain_dates(
-    rows: pd.DataFrame, target: str, min_dates: int, min_rows: int, every_weeks: int
+    rows: pd.DataFrame, target: str, min_dates: int, min_rows: int | None, every_weeks: int
 ) -> list[date]:
     """First grid date meeting both minimums, then every ``every_weeks`` grid weeks."""
     dates = sorted(set(rows["grid_date"]))
@@ -449,16 +468,15 @@ def run_job(
     job: ModuleJob, rows: pd.DataFrame, config: ModelConfig, build_id: str
 ) -> tuple[list[dict[str, Any]], list[Fold]]:
     walk = config.walk_forward
-    schedule = retrain_dates(
-        rows, job.target, walk.min_train_dates, walk.min_train_rows, walk.retrain_every_weeks
-    )
+    min_dates, min_rows = level_minimums(job.level, config)
+    schedule = retrain_dates(rows, job.target, min_dates, min_rows, walk.retrain_every_weeks)
     folds: dict[date, Fold] = {}
     records: list[dict[str, Any]] = []
     for grid_date, targets in rows.groupby("grid_date", sort=True):
         retrain = fold_for(schedule, grid_date)
         if retrain is None:
             train = training_set(rows, job.target, grid_date)
-            reason = minimum_reason(train, walk.min_train_dates, walk.min_train_rows)
+            reason = minimum_reason(train, min_dates, min_rows)
             for row in targets.itertuples(index=False):
                 records.append(
                     _record(job, row, None, STATUS_SKIPPED, reason, None, train, build_id)
@@ -541,9 +559,8 @@ def explain_fold(
     if day not in dates:
         raise WalkForwardError(f"{day} is not a grid date of the dataset ({dates[0]}..{dates[-1]})")
     walk = config.walk_forward
-    schedule = retrain_dates(
-        rows, job.target, walk.min_train_dates, walk.min_train_rows, walk.retrain_every_weeks
-    )
+    min_dates, min_rows = level_minimums(job.level, config)
+    schedule = retrain_dates(rows, job.target, min_dates, min_rows, walk.retrain_every_weeks)
     retrain = fold_for(schedule, day)
     if retrain is None:
         retrain = day
@@ -556,7 +573,7 @@ def explain_fold(
     else:
         note = f"retrain every {walk.retrain_every_weeks} grid weeks from {schedule[0]}"
     train = training_set(rows, job.target, retrain)
-    reason = minimum_reason(train, walk.min_train_dates, walk.min_train_rows)
+    reason = minimum_reason(train, min_dates, min_rows)
     if reason is None:
         fold = fit_fold(job, rows, retrain, config)
     else:
@@ -631,6 +648,7 @@ __all__ = [
     "fit_module_on",
     "fold_for",
     "jobs_for",
+    "level_minimums",
     "make_regressor",
     "module_features",
     "prepare_frame",

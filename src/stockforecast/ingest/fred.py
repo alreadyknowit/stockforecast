@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as datetime_time
 from pathlib import Path
 from typing import Any, Callable
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -25,6 +26,9 @@ FRED_OBSERVATIONS_URL = f"{FRED_BASE_URL}/series/observations"
 FRED_DATASET = "fred_series"
 FRED_META_DATASET = "fred_meta"
 FRED_SOURCE = "fred"
+# FRED rejects realtime_end / observation_end after its own "today", which is the
+# date in St. Louis (US Central time), not the caller's local date.
+FRED_TIMEZONE = ZoneInfo("America/Chicago")
 PAGE_SIZE = 100_000
 RETRY_COUNT = 4
 RETRYABLE_STATUS_CODES = {429}
@@ -245,6 +249,14 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def fred_today(now: Callable[[], datetime] = _utc_now) -> date:
+    """FRED's current date: today in America/Chicago, never the local date."""
+    current = now()
+    if current.tzinfo is None:
+        raise ValueError("fred_today needs a timezone-aware clock")
+    return current.astimezone(FRED_TIMEZONE).date()
+
+
 def _metadata_row(
     series: MacroSeries,
     metadata: dict[str, Any],
@@ -402,7 +414,12 @@ def fetch_macro(
     retry_missing: bool = False,
     now: Callable[[], datetime] = _utc_now,
 ) -> list[MacroSeriesSummary]:
-    """Fetch configured FRED data into the store and update its coverage ledger."""
+    """Fetch configured FRED data into the store and update its coverage ledger.
+
+    ``end`` is capped at ``fred_today(now)`` so no request asks for a date after
+    FRED's own today, and ledger ranges end there too.
+    """
+    end = min(end, fred_today(now))
     if start > end:
         raise ValueError("start must be on or before end")
     run_id = store.begin_run("fetch macro")
@@ -615,6 +632,7 @@ __all__ = [
     "fetch_macro",
     "load_macro_series",
     "macro_list",
+    "fred_today",
     "macro_range",
     "macro_timeline",
 ]

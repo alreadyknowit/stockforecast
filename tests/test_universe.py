@@ -233,3 +233,28 @@ def test_progress_line_has_index_items_elapsed_and_eta() -> None:
         "[1/4] AAPL: articles written=3, elapsed 10s, ETA 30s",
         "[2/4] MSFT: articles written=0, elapsed 20s, ETA 20s",
     ]
+
+
+def test_listed_ciks_use_the_first_with_a_10k_and_report_it(tmp_path: Path) -> None:
+    no_annual = {"filings": {"recent": {"form": ["8-K12B", "4"],
+                                        "filingDate": ["2026-07-01", "2026-11-30"]},
+                             "files": []}}
+    edgar = FakeEdgar({"XOMX": "20"}, subs={"0000000020": no_annual})
+    text = (
+        entry_yaml("XOMX", "Energy", "XLE")
+        + '  ciks: ["0000000020", "21"]\n'
+        + entry_yaml("SOLO", "Energy", "XLE")
+    )
+    edgar.tickers["SOLO"] = "30"
+    checks, _, _ = run(tmp_path, text, edgar, FakePrices({}))
+    assert checks["XOMX"].status == "PASS"
+    assert "cik_used: 0000000021 (first of 0000000020, 0000000021 with a 10-K)" in (
+        checks["XOMX"].reason
+    )
+    assert "concept 0000000021" in edgar.calls
+    # Without the predecessor the same ticker fails as a new registrant.
+    alone = FakeEdgar({"XOMX": "20"}, subs={"0000000020": no_annual})
+    single, _, _ = run(tmp_path, entry_yaml("XOMX", "Energy", "XLE"), alone, FakePrices({}))
+    assert single["XOMX"].status == "FAIL"
+    assert "no_annual_report" in single["XOMX"].reason
+    assert "cik_used" not in checks["SOLO"].reason

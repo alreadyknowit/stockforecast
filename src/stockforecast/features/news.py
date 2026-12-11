@@ -10,6 +10,11 @@ Items are placed in time by their available_time (publish time). Rules:
   (the provider returns empty windows), so a window that starts before the
   earliest visible article is NULL instead of a misleading low count.
 * Zero versus NULL: a window must also be ledger OK end to end.
+* Truncation: a TRUNCATED ledger day holds the provider's per-request maximum,
+  so the day is incomplete. Count and share features (news_count_1w,
+  news_volume_ratio_1w_13w, news_relevant_share_4w) are NULL when their window
+  contains a TRUNCATED day; tone features stay computed (they average a sample)
+  and their explain output names the truncated days.
 * Tone uses s = p_positive - p_negative from the derived news_sentiment table,
   joined to items already selected by available_time; an unscored item makes
   tone NULL rather than being skipped.
@@ -145,7 +150,10 @@ class NewsCalculator:
         extreme = sorted(scored, key=lambda row: abs(row[2]), reverse=True)[
             : int(self.config["explain_extreme_headlines"])
         ]
+        truncation = self.truncation_note(days)
+        extra = {} if truncation is None else {"truncation": truncation}
         return {
+            **extra,
             "window": f"({data.start.isoformat()}, {self.as_of.isoformat()}]",
             "news_history_start": (
                 None if self.history_start is None else self.history_start.isoformat() + "+00:00"
@@ -158,6 +166,29 @@ class NewsCalculator:
                 {"s": round(row[2], 4), "label": row[3], "headline": row[1]} for row in extreme
             ],
         }
+
+    def truncation_note(self, days: int) -> str | None:
+        """Name the TRUNCATED ledger days inside the window, or None."""
+        start = self.cutoff - pd.Timedelta(days=days)
+        segments = self.ledger.truncated(start.date(), self.as_of.date())
+        if not segments:
+            return None
+        parts = []
+        for item in segments:
+            span = str(item.start) if item.start == item.end else f"{item.start}..{item.end}"
+            detail = f" ({item.reason})" if item.reason else ""
+            parts.append(f"{span}{detail}")
+        return f"window contains TRUNCATED day(s) for {self.ticker}: " + "; ".join(parts)
+
+    def count_gate(self, days: int) -> FeatureValue | None:
+        """Gate for counts and shares: the common gate, then no TRUNCATED day in the window."""
+        blocked = self.gate(days)
+        if blocked is not None:
+            return blocked
+        note = self.truncation_note(days)
+        if note is not None:
+            return FeatureValue.missing(note, **self.details(days))
+        return None
 
     def gate(self, days: int) -> FeatureValue | None:
         """NULL reasons that apply before any counting: history start, then ledger."""
@@ -175,13 +206,13 @@ class NewsCalculator:
         return None
 
     def count(self, days: int) -> FeatureValue:
-        blocked = self.gate(days)
+        blocked = self.count_gate(days)
         if blocked is not None:
             return blocked
         return FeatureValue.ok(len(self.window(days).deduped), **self.details(days))
 
     def volume_ratio(self, short_days: int, long_days: int) -> FeatureValue:
-        blocked = self.gate(long_days)
+        blocked = self.count_gate(long_days)
         if blocked is not None:
             return blocked
         long = len(self.window(long_days).deduped)
@@ -200,7 +231,7 @@ class NewsCalculator:
         )
 
     def relevant_share(self, days: int) -> FeatureValue:
-        blocked = self.gate(days)
+        blocked = self.count_gate(days)
         if blocked is not None:
             return blocked
         data = self.window(days)

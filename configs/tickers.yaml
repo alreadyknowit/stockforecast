@@ -280,7 +280,7 @@
   sector_etf: XLV
   aliases: ["ICU Medical"]
   # size: small
-# --- Financials (18) ---
+# --- Financials (19) ---
 - ticker: JPM
   sector: Financials
   sector_etf: XLF
@@ -355,6 +355,15 @@
   sector: Financials
   sector_etf: XLF
   aliases: ["Horace Mann"]
+  # size: small
+- ticker: NAVI
+  sector: Financials
+  sector_etf: XLF
+  aliases: ["Navient"]
+  # 2026-10 holding-company reorganization: NAVI now maps to Navient Holdings, Inc.
+  # (CIK 0002152623, no 10-K yet); filings before that sit under Navient LLC,
+  # formerly Navient Corp (CIK 0001593538). Current CIK first, then predecessors.
+  ciks: ["0002152623", "0001593538"]
   # size: small
 - ticker: BANR
   sector: Financials
@@ -634,7 +643,16 @@
   sector_etf: XLP
   aliases: ["Andersons"]
   # size: small
-# --- Energy (18) ---
+# --- Energy (19) ---
+- ticker: XOM
+  sector: Energy
+  sector_etf: XLE
+  aliases: ["Exxon", "ExxonMobil"]
+  # 2026-07-01 holding-company reorganization: XOM now maps to ExxonMobil Holdings
+  # Corp (CIK 0002115436, no 10-K yet); filings before that sit under Exxon Mobil
+  # Corp (CIK 0000034088). Current CIK first, then predecessors.
+  ciks: ["0002115436", "0000034088"]
+  # size: large
 - ticker: CVX
   sector: Energy
   sector_etf: XLE

@@ -15,3 +15,6 @@ finnhub_max_requests_per_minute: 30
 news_lookback_days_before_grid: 28
 news_window_days: 14
 news_max_history_days: 400
+# Finnhub per-request item maximum (from the stored one-day counts: max 250).
+# A one-day window returning this many items is recorded TRUNCATED.
+news_per_request_cap: 250

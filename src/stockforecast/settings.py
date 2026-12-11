@@ -6,7 +6,7 @@ from typing import Any
 
 import yaml
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_DIR = PROJECT_ROOT / "configs"
@@ -42,6 +42,9 @@ class ProjectSettings(BaseModel):
     # News windows ending more than this many days before today are recorded MISSING
     # without a request: the Finnhub free plan serves only about one year of history.
     news_max_history_days: int = Field(default=400, gt=0)
+    # Finnhub company-news returns at most this many items per request; a one-day
+    # window that returns this many is stored and recorded TRUNCATED (incomplete).
+    news_per_request_cap: int = Field(default=250, gt=0)
 
 
 class TickerConfig(BaseModel):
@@ -55,6 +58,25 @@ class TickerConfig(BaseModel):
     # Optional company names matched as whole words (case-insensitive) when
     # deciding whether a news headline is about this ticker.
     aliases: list[str] = Field(default_factory=list)
+    # Optional SEC CIKs, current first, then predecessors (after a change of SEC
+    # registrant, e.g. a holding-company reorganization). EDGAR fetch reads every
+    # listed CIK; universe check uses the first one with a 10-K. Empty: SEC map.
+    ciks: list[str] = Field(default_factory=list)
+
+    @field_validator("ciks", mode="before")
+    @classmethod
+    def _normalize_ciks(cls, value: Any) -> list[str]:
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ValueError("ciks must be a list")
+        result = []
+        for item in value:
+            text = str(item).strip()
+            if not text.isdigit() or len(text) > 10:
+                raise ValueError(f"CIK {item!r} must be up to 10 digits")
+            result.append(text.zfill(10))
+        return result
 
 
 class ResolvedConfig(BaseModel):

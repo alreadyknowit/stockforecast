@@ -18,7 +18,9 @@ from stockforecast.ingest.news import (
     FinnhubRequestError,
     article_observations,
     fetch_news,
+    mark_truncated_news_days,
     monthly_article_counts,
+    truncated_reason,
 )
 from stockforecast.store import Store
 
@@ -269,6 +271,51 @@ def test_one_day_large_response_is_kept_and_warned(temporary_store: Store) -> No
     assert summary.warnings and "one-day window" in summary.warnings[0]
     coverage = temporary_store.coverage_report(dataset=NEWS_DATASET, key="AAPL")
     assert coverage.loc[0, "status"] == "OK"
+
+
+def test_one_day_window_at_the_cap_is_stored_and_recorded_truncated(
+    temporary_store: Store,
+) -> None:
+    fake = FixtureNewsClient([article(index) for index in range(250)])
+    summary = fetch_news(
+        temporary_store, ["AAPL"], date(2025, 2, 3), date(2025, 2, 3), fake,
+        per_request_cap=250,
+    )[0]
+    assert summary.articles_written == 250
+    assert summary.windows_truncated == 1
+    coverage = temporary_store.coverage_report(dataset=NEWS_DATASET, key="AAPL")
+    assert list(coverage["status"]) == ["TRUNCATED"]
+    assert coverage.loc[0, "reasons"] == (
+        "provider returned 250 items, the per-request maximum; the day is incomplete"
+    )
+    # A TRUNCATED day is not refetched (the cap would repeat), even with retry_missing.
+    again = fetch_news(
+        temporary_store, ["AAPL"], date(2025, 2, 3), date(2025, 2, 3), fake,
+        retry_missing=True, per_request_cap=250,
+    )[0]
+    assert again.nothing_to_fetch and len(fake.calls) == 1
+
+
+def test_mark_truncated_only_adds_ledger_rows_for_days_at_the_cap(
+    temporary_store: Store,
+) -> None:
+    for day, count in ((date(2025, 2, 3), 250), (date(2025, 2, 4), 249)):
+        fetch_news(
+            temporary_store, ["AAPL"], day, day,
+            FixtureNewsClient([article(day.day * 1000 + i) for i in range(count)]),
+            per_request_cap=10_000,
+        )
+    observations = len(temporary_store.query_observations(dataset=NEWS_DATASET))
+    dry = mark_truncated_news_days(temporary_store, 250, apply=False)
+    assert (dry.max_count, dry.max_frequency, dry.candidates, dry.added) == (250, 1, 1, 1)
+    assert temporary_store.coverage_report(dataset=NEWS_DATASET, status="TRUNCATED").empty
+    first = mark_truncated_news_days(temporary_store, 250, apply=True)
+    second = mark_truncated_news_days(temporary_store, 250, apply=True)
+    assert (first.added, second.added, second.already) == (1, 0, 1)
+    truncated = temporary_store.coverage_report(dataset=NEWS_DATASET, status="TRUNCATED")
+    assert list(truncated["range_start"]) == [date(2025, 2, 3)]
+    assert truncated.loc[0, "reasons"] == truncated_reason(250)
+    assert len(temporary_store.query_observations(dataset=NEWS_DATASET)) == observations
 
 
 def test_empty_window_is_missing_and_only_retried_when_requested(temporary_store: Store) -> None:

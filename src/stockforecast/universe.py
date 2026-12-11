@@ -101,6 +101,7 @@ class UniverseEntry:
     sector: str
     sector_etf: str
     raw: dict[str, Any] = field(default_factory=dict)
+    ciks: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -150,6 +151,7 @@ def load_universe(path: Path | str) -> list[UniverseEntry]:
                 sector=str(item.get("sector") or "").strip(),
                 sector_etf=str(item.get("sector_etf") or "").strip().upper(),
                 raw=item,
+                ciks=[str(cik).strip().zfill(10) for cik in item.get("ciks") or []],
             )
         )
     return entries
@@ -191,6 +193,24 @@ def latest_annual_form(submissions: Any, client: Any) -> str | None:
         if form is not None:
             return form
     return None
+
+
+def _first_cik_with_annual_report(
+    candidates: list[str], client: Any
+) -> tuple[str, str | None, str | None]:
+    """(cik, newest annual form, error) for the first candidate that has an annual report.
+
+    With none, returns the first candidate and form None. A request error stops the
+    search (the ticker cannot be verified).
+    """
+    for cik in candidates:
+        try:
+            form = latest_annual_form(client.get_submissions(cik), client)
+        except Exception as error:
+            return cik, None, f"CIK {cik}: {type(error).__name__}: {error}"
+        if form is not None:
+            return cik, form, None
+    return candidates[0], None, None
 
 
 def share_class_count(concept: Any) -> tuple[int, str | None]:
@@ -259,24 +279,38 @@ def check_universe(
         results.append(check)
 
         # SEC EDGAR rules
-        if ticker_map_error is not None:
+        if entry.ciks:
+            candidates = list(entry.ciks)
+            mapped = (ciks or {}).get(entry.ticker)
+            if mapped is not None and mapped != candidates[0]:
+                check.notes.append(
+                    f"note: SEC map CIK {mapped} differs from first listed CIK {candidates[0]}"
+                )
+        elif ticker_map_error is not None:
+            candidates = []
             check.fails.append(ticker_map_error)
         elif entry.ticker not in (ciks or {}):
+            candidates = []
             check.fails.append("no_cik: ticker not found in the SEC ticker map")
         else:
-            cik = ciks[entry.ticker]
-            try:
-                form = latest_annual_form(edgar_client.get_submissions(cik), edgar_client)
-                if form is None:
-                    check.fails.append(
-                        f"no_annual_report: CIK {cik} has no 10-K/20-F/40-F yet "
-                        "(new registrant, e.g. a holding-company reorganization; "
-                        "older filings sit under the predecessor CIK)"
-                    )
-                elif form not in ("10-K", "10-KT"):
-                    check.fails.append(f"foreign_filer: latest annual report is a {form}")
-            except Exception as error:
-                check.fails.append(f"edgar_error: submissions ({type(error).__name__}: {error})")
+            candidates = [ciks[entry.ticker]]
+        if candidates:
+            cik, form, error_text = _first_cik_with_annual_report(candidates, edgar_client)
+            if error_text is not None:
+                check.fails.append(f"edgar_error: submissions ({error_text})")
+            elif form is None:
+                listed = ", ".join(candidates)
+                check.fails.append(
+                    f"no_annual_report: CIK {listed} has no 10-K/20-F/40-F yet "
+                    "(new registrant, e.g. a holding-company reorganization; "
+                    "older filings sit under the predecessor CIK: list it under ciks)"
+                )
+            elif form not in ("10-K", "10-KT"):
+                check.fails.append(f"foreign_filer: latest annual report is a {form}")
+            if entry.ciks and form is not None:
+                check.notes.append(
+                    f"cik_used: {cik} (first of {', '.join(candidates)} with a {form})"
+                )
             try:
                 concept = edgar_client.get_company_concept(
                     cik, "dei", "EntityCommonStockSharesOutstanding"

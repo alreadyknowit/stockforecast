@@ -6,6 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from typer.testing import CliRunner
@@ -450,3 +451,39 @@ def test_live_dgs10_fetch_last_60_days() -> None:
     )
     rows = payload["observations"]
     assert any(row.get("value") != "." for row in rows)
+
+
+ISTANBUL_AFTER_MIDNIGHT = datetime(2026, 12, 11, 1, 30, tzinfo=ZoneInfo("Europe/Istanbul"))
+
+
+def test_fred_today_uses_chicago_date_not_local_date() -> None:
+    assert fred.fred_today(lambda: ISTANBUL_AFTER_MIDNIGHT) == date(2026, 12, 10)
+
+
+def test_fetch_never_requests_or_records_an_end_after_fred_today(
+    temporary_store: Store,
+) -> None:
+    client = FakeFredClient(
+        observations={
+            "DGS10": [{"date": "2026-12-09", "value": "4.1"}],
+            "CPIAUCSL": [_vintage_row("2026-10-01", "2026-11-13", 320.0, "9999-12-31")],
+        }
+    )
+    # The local (Istanbul) date is already 2026-12-11; FRED's today is 2026-12-10.
+    fetch_macro(
+        temporary_store,
+        [_daily(), _vintage()],
+        date(2026, 11, 1),
+        ISTANBUL_AFTER_MIDNIGHT.date(),
+        client,
+        now=lambda: ISTANBUL_AFTER_MIDNIGHT,
+    )
+    assert client.observation_calls
+    assert all(end <= date(2026, 12, 10) for _, _, end, _, _ in client.observation_calls)
+    ledger = temporary_store.connection.execute(
+        "SELECT max(range_end), count(*) FILTER (WHERE status = 'ERROR') "
+        "FROM coverage WHERE dataset = ?",
+        [FRED_DATASET],
+    ).fetchone()
+    assert ledger[0] <= date(2026, 12, 10)
+    assert ledger[1] == 0

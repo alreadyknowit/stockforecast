@@ -21,6 +21,18 @@ NEWS_DATASET = "news_company"
 NEWS_SOURCE = "finnhub"
 EMPTY_WINDOW_REASON = "provider returned no articles in window (no news or history limit)"
 TRANSIENT_RETRIES = 3
+# Finnhub company-news returns at most this many items per request. Found from
+# the stored one-day window counts (`store mark-news-truncated` prints them).
+DEFAULT_PER_REQUEST_CAP = 250
+TRUNCATED = "TRUNCATED"
+
+
+def truncated_reason(item_count: int) -> str:
+    """Ledger reason of a one-day window that hit the provider's per-request cap."""
+    return (
+        f"provider returned {item_count} items, the per-request maximum; "
+        "the day is incomplete"
+    )
 
 
 def history_limit_reason(max_history_days: int) -> str:
@@ -179,6 +191,7 @@ class NewsTickerSummary:
     articles_written: int = 0
     windows_missing: int = 0
     windows_error: int = 0
+    windows_truncated: int = 0
     skipped_items: int = 0
     earliest_article_date: date | None = None
     latest_article_date: date | None = None
@@ -264,7 +277,7 @@ def missing_news_windows(
                 segment_start: date | None = None
                 while current <= missing_end:
                     latest_status = latest_status_by_day.get(current)
-                    should_fetch = latest_status not in {"OK", "MISSING"}
+                    should_fetch = latest_status not in {"OK", "MISSING", TRUNCATED}
                     if should_fetch and segment_start is None:
                         segment_start = current
                     elif not should_fetch and segment_start is not None:
@@ -339,8 +352,12 @@ def fetch_news(
     max_history_days: int | None = None,
     today: date | None = None,
     progress: Callable[[str, int], None] | None = None,
+    per_request_cap: int = DEFAULT_PER_REQUEST_CAP,
 ) -> list[NewsTickerSummary]:
     """Fetch uncovered ticker news windows, newest first, recording every outcome.
+
+    A one-day window that returns ``per_request_cap`` items or more is stored but
+    recorded TRUNCATED (the provider's maximum; the day is incomplete).
 
     Windows ending more than ``max_history_days`` before ``today`` are recorded MISSING
     without a request (the free plan cannot serve them). ``progress(ticker, articles)``
@@ -513,16 +530,19 @@ def fetch_news(
                 summary.latest_article_date = max(
                     filter(None, (summary.latest_article_date, latest))
                 )
+                capped = range_start == range_end and len(items) >= per_request_cap
                 _record_coverage(
                     store,
                     run_id,
                     ticker,
                     range_start,
                     range_end,
-                    "OK",
-                    None,
+                    TRUNCATED if capped else "OK",
+                    truncated_reason(len(items)) if capped else None,
                     len(rows),
                 )
+                if capped:
+                    summary.windows_truncated += 1
             elif items:
                 _record_coverage(
                     store,
@@ -656,6 +676,80 @@ def _annotate_prior_history_limited_windows(store: Store, run_id: str, ticker: s
         )
 
 
+@dataclass
+class TruncationMark:
+    """Result of marking capped one-day news windows TRUNCATED."""
+
+    max_count: int | None
+    max_frequency: int
+    cap: int
+    candidates: int
+    added: int
+    already: int
+    days: list[tuple[str, date, int]] = field(default_factory=list)
+
+
+def one_day_window_counts(store: Store) -> pd.DataFrame:
+    """Stored item counts of one-day news windows that were recorded OK.
+
+    Columns: key, day, row_count (the largest count recorded for that day).
+    """
+    return store.connection.execute(
+        """
+        SELECT key, range_start AS day, MAX(row_count) AS row_count
+        FROM coverage
+        WHERE scope = 'ticker' AND dataset = ? AND status = 'OK'
+          AND range_start = range_end
+        GROUP BY key, range_start
+        ORDER BY key, range_start
+        """,
+        [NEWS_DATASET],
+    ).fetchdf()
+
+
+def mark_truncated_news_days(store: Store, cap: int, *, apply: bool) -> TruncationMark:
+    """Add TRUNCATED ledger rows for one-day OK windows whose stored count is >= cap.
+
+    Only coverage rows are added; observations and existing ledger rows are untouched.
+    With ``apply`` False nothing is written (the result lists what would be added).
+    """
+    if cap <= 0:
+        raise ValueError("cap must be greater than zero")
+    counts = one_day_window_counts(store)
+    max_count = None if counts.empty else int(counts["row_count"].max())
+    max_frequency = 0 if counts.empty else int((counts["row_count"] == max_count).sum())
+    capped = counts.loc[counts["row_count"] >= cap]
+    existing = {
+        (str(key), day)
+        for key, day in store.connection.execute(
+            """
+            SELECT key, range_start FROM coverage
+            WHERE scope = 'ticker' AND dataset = ? AND status = ? AND range_start = range_end
+            """,
+            [NEWS_DATASET, TRUNCATED],
+        ).fetchall()
+    }
+    result = TruncationMark(max_count, max_frequency, cap, len(capped), 0, 0)
+    run_id = store.begin_run("store mark-news-truncated") if apply else None
+    try:
+        for key, day, count in capped.itertuples(index=False):
+            day = pd.Timestamp(day).date()
+            result.days.append((str(key), day, int(count)))
+            if (str(key), day) in existing:
+                result.already += 1
+                continue
+            if run_id is not None:
+                _record_coverage(
+                    store, run_id, str(key), day, day, TRUNCATED, truncated_reason(int(count)),
+                    int(count),
+                )
+            result.added += 1
+    finally:
+        if run_id is not None:
+            store.end_run(run_id)
+    return result
+
+
 def month_starts(start: date, end: date) -> list[date]:
     """Return each calendar month's first day within an inclusive date range."""
     months: list[date] = []
@@ -722,7 +816,13 @@ def stored_articles(
 
 
 __all__ = [
+    "DEFAULT_PER_REQUEST_CAP",
     "EMPTY_WINDOW_REASON",
+    "TRUNCATED",
+    "TruncationMark",
+    "mark_truncated_news_days",
+    "one_day_window_counts",
+    "truncated_reason",
     "FinnhubClient",
     "FinnhubRateLimitError",
     "FinnhubRateLimiter",

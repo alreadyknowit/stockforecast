@@ -463,3 +463,43 @@ def test_store_and_coverage_cli_commands_on_an_empty_temporary_store(
     assert "fetch_runs: 0" in info_result.stdout
     assert report_result.exit_code == 0, report_result.stdout
     assert "No coverage records yet." in report_result.stdout
+
+
+def test_old_coverage_table_is_rebuilt_to_allow_truncated(tmp_path: Path) -> None:
+    data = tmp_path / "data"
+    data.mkdir()
+    connection = duckdb.connect(str(data / "store.duckdb"))
+    connection.execute(
+        """
+        CREATE TABLE coverage (
+            scope VARCHAR NOT NULL, dataset VARCHAR NOT NULL, key VARCHAR NOT NULL,
+            source VARCHAR NOT NULL, range_start DATE NOT NULL, range_end DATE NOT NULL,
+            status VARCHAR NOT NULL CHECK (status IN ('OK', 'MISSING', 'ERROR')),
+            reason VARCHAR, row_count BIGINT NOT NULL, fetched_at TIMESTAMP NOT NULL,
+            run_id VARCHAR NOT NULL, CHECK (range_start <= range_end)
+        )
+        """
+    )
+    connection.execute(
+        "INSERT INTO coverage VALUES ('ticker', 'news_company', 'AAPL', 'x', "
+        "DATE '2025-01-01', DATE '2025-01-31', 'OK', NULL, 5, TIMESTAMP '2025-02-01', 'r0')"
+    )
+    connection.close()
+    with Store(data) as store:
+        store.record_coverage(
+            "ticker", "news_company", "AAPL", "x", date(2025, 1, 2), date(2025, 1, 2),
+            "TRUNCATED", "provider returned 250 items", 250, "r1",
+        )
+        rows = store.connection.execute(
+            "SELECT status, row_count FROM coverage ORDER BY range_start"
+        ).fetchall()
+        segments = store.coverage_segments(
+            "ticker", "news_company", "AAPL", date(2025, 1, 1), date(2025, 1, 3)
+        )
+        with pytest.raises(ValueError, match="reason is required"):
+            store.record_coverage(
+                "ticker", "news_company", "AAPL", "x", date(2025, 1, 3), date(2025, 1, 3),
+                "TRUNCATED", None, 250, "r2",
+            )
+    assert rows == [("OK", 5), ("TRUNCATED", 250)]
+    assert [segment[2] for segment in segments] == ["OK", "TRUNCATED", "OK"]

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import requests
 from pydantic import SecretStr
 from typer.testing import CliRunner
 
@@ -544,3 +545,106 @@ def test_live_aapl_edgar_data(tmp_path: Path) -> None:
         earnings = filing_overview(store, "AAPL", form="8-K", items="2.02")
     assert not facts.empty
     assert not earnings.empty
+
+
+def _new_registrant_payloads():
+    """Fixture: new holding company CIK 2 (one 8-K, one later 10-Q fact) and predecessor
+    CIK 1 (the fixture filings and facts). The 2024 revenue fact is reported under both."""
+    new_submissions = {
+        "filings": {
+            "recent": {
+                "accessionNumber": ["0000000002-25-000009", "0000000002-25-000010"],
+                "filingDate": ["2025-07-01", "2025-08-01"],
+                "reportDate": ["2025-07-01", "2025-06-30"],
+                "acceptanceDateTime": ["2025-07-01T12:00:00.000Z", "2025-08-01T20:05:00.000Z"],
+                "form": ["8-K12B", "10-Q"],
+                "items": ["", ""],
+                "primaryDocument": ["reorg.htm", "q2.htm"],
+            },
+            "files": [],
+        }
+    }
+    new_facts = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {"start": "2024-01-01", "end": "2024-12-31", "val": 100000,
+                             "accn": "0000000002-25-000010", "fy": 2025, "fp": "Q2",
+                             "form": "10-Q", "filed": "2025-08-01"},
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    return {"0000000002": new_submissions, "0000000001": SUBMISSIONS}, {
+        "0000000002": new_facts,
+        "0000000001": FACTS,
+    }
+
+
+class TwoCikClient(FixtureEdgarClient):
+    def __init__(self, missing_facts: set[str] = frozenset()):
+        super().__init__()
+        self.subs_by_cik, self.facts_by_cik = _new_registrant_payloads()
+        self.missing_facts = missing_facts
+
+    def get_company_tickers(self):
+        self.calls.append("company_tickers")
+        return {"0": {"cik_str": 2, "ticker": "NEWCO"}}
+
+    def get_submissions(self, cik):
+        self.calls.append(f"submissions:{cik}")
+        return self.subs_by_cik[cik]
+
+    def get_company_facts(self, cik):
+        self.calls.append(f"facts:{cik}")
+        if cik in self.missing_facts:
+            raise _http_404()
+        return self.facts_by_cik[cik]
+
+
+def _http_404():
+    response = SimpleNamespace(status_code=404)
+    return requests.HTTPError("404 Client Error: Not Found", response=response)
+
+
+def test_listed_ciks_store_facts_and_filings_of_every_cik_under_the_ticker(
+    temporary_store: Store, tmp_path: Path
+) -> None:
+    client = TwoCikClient()
+    summary = fetch_edgar(
+        temporary_store, ["NEWCO"], date(2024, 1, 1), date(2025, 12, 31), tmp_path / "data",
+        ["us-gaap:Revenues"], client, cik_lists={"NEWCO": ["2", "0000000001"]},
+    )[0]
+    assert summary.ciks == ["0000000002", "0000000001"]
+    assert not summary.errors
+    assert "submissions:0000000002" in client.calls and "submissions:0000000001" in client.calls
+    assert "facts:0000000002" in client.calls and "facts:0000000001" in client.calls
+    filings = temporary_store.query_observations(dataset=FILING_DATASET, key="NEWCO")
+    fields = set(filings["field"])
+    assert "10-Q:0000000002-25-000010" in fields  # 8-K12B is not a stored form
+    assert "10-K:0000000000-25-000001" in fields
+    facts = temporary_store.query_observations(dataset=FACT_DATASET, key="NEWCO")
+    # The same FY2024 revenue under both CIKs: both rows kept, each with its own
+    # acceptance time (predecessor 10-K, then the new registrant's 10-Q).
+    same_period = facts.loc[pd.to_datetime(facts["event_time"]) == pd.Timestamp("2024-12-31")]
+    times = sorted(pd.Timestamp(t) for t in same_period["available_time"])
+    assert pd.Timestamp("2025-02-01 16:10:00") in times
+    assert pd.Timestamp("2025-08-01 20:05:00") in times
+    assert set(same_period["key"]) == {"NEWCO"}
+
+
+def test_new_registrant_without_companyfacts_is_not_an_error(
+    temporary_store: Store, tmp_path: Path
+) -> None:
+    client = TwoCikClient(missing_facts={"0000000002"})
+    summary = fetch_edgar(
+        temporary_store, ["NEWCO"], date(2024, 1, 1), date(2025, 12, 31), tmp_path / "data",
+        ["us-gaap:Revenues"], client, cik_lists={"NEWCO": ["0000000002", "0000000001"]},
+    )[0]
+    assert not summary.errors and summary.facts_written > 0
+    coverage = temporary_store.coverage_report(dataset=FACT_DATASET, key="NEWCO")
+    assert "ERROR" not in set(coverage["status"])

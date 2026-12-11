@@ -16,6 +16,13 @@ and never replace stored values. EDGAR fact fields append unit and duration
 Use `stockforecast store purge-observations --dataset ... --yes` only for an
 explicit schema-fix migration.
 
+Coverage-ledger statuses: OK, MISSING, ERROR, and TRUNCATED (rows were stored
+but the provider capped the response, so the range is known to be incomplete;
+it is not refetched). FRED request end dates (`observation_end`,
+`realtime_end`) and FRED ledger ranges end at today's date in America/Chicago
+(FRED's time zone), never the local date: after local midnight in UTC+3, FRED
+still rejects the local date with HTTP 400.
+
 Audit notes: `price_daily` has one close/bar per symbol and event date; FRED daily
 series use a unique date, vintage series use date plus release availability, and
 `fred_meta` uses per-fetch availability. These keys are distinct by design.
@@ -101,6 +108,15 @@ ticker-map cache) and writes nothing to the store. One row per ticker:
 | FAIL | `edgar_error` / `price_error` | a request failed, so the ticker could not be verified |
 | WARN | `small_sector` | fewer than `xs.min_sector_size` passing tickers in the sector |
 | WARN | `ambiguous_ticker` | one or two letters, or an ordinary English word |
+
+A ticker whose SEC registrant changed (e.g. a holding-company reorganization)
+lists its CIKs in `configs/tickers.yaml` as `ciks: [<current>, <predecessor>,
+...]`. `fetch edgar` then reads filings and facts from every listed CIK and
+stores them under the ticker (available_time unchanged; the same fact reported
+under two CIKs keeps both rows when their keys differ, and the as-of rules pick
+the visible one). `universe check` uses the first listed CIK that has an annual
+report and shows it as `cik_used: <cik>`. XOM (0002115436, predecessor
+0000034088) and NAVI (0002152623, predecessor 0001593538) use this.
 
 The share count comes from SEC's `companyconcept` endpoint (one XBRL tag of
 the same company-facts data). That endpoint omits facts reported only per
@@ -225,6 +241,17 @@ commit pinned in `configs/features.yaml` (`news.model_revision`).
   records them in the ledger as MISSING with reason `older than provider free
   history (news_max_history_days=<n>)`, without a request. Existing ledger rows
   are untouched; `--dry-run` shows these windows as "WOULD record MISSING".
+- **Provider per-request cap (`news_per_request_cap`, default 250).** Finnhub
+  returns at most 250 items per request (the largest stored one-day count). A
+  one-day window that returns that many is stored and recorded TRUNCATED with
+  reason `provider returned <n> items, the per-request maximum; the day is
+  incomplete`. news_count_1w, news_volume_ratio_1w_13w and
+  news_relevant_share_4w are NULL (with that reason) when their window contains
+  a TRUNCATED day for the ticker; tone features stay computed (they average a
+  sample) and their explain output names the truncated days (`truncation`).
+  `store mark-news-truncated [--cap N] [--yes]` prints the one-day count
+  distribution and adds TRUNCATED ledger rows for already-stored days at the cap
+  (ledger rows only; observations untouched; dry run without `--yes`).
 - **News history start versus the ledger.** The ledger can be OK before the
   first stored article: for AAPL the ledger is OK from 2025-11-28 (the provider
   answered with empty windows) but the first stored article is 2025-12-11 (the
@@ -310,8 +337,11 @@ Walk-forward schedule:
   `label_available_time <= grid_as_of(R)`; nothing else. With 12-week labels the
   newest usable grid date is about R - 12 weeks.
 - The first retrain date is the first grid Friday whose training set has at
-  least `min_train_dates` distinct grid dates and `min_train_rows` rows; then
-  every `retrain_every_weeks` grid weeks. A prediction for T uses the model of
+  least `min_train_dates` distinct label dates and, for pooled stock jobs only,
+  `min_train_rows` rows; then every `retrain_every_weeks` grid weeks.
+  Date-level jobs (the regime group, `baseline_market_mean`, `baseline_zero` on
+  `y_spy`) have one row per grid date, so only `min_train_dates` applies to
+  them; `min_train_rows` applies to pooled stock modules and stock baselines. A prediction for T uses the model of
   the latest retrain date <= T. Before the first retrain every prediction is
   SKIPPED with the counts that were too small.
 - Per fold, `feature_tiers` runs on that fold's training rows: core + flagged

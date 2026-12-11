@@ -36,6 +36,7 @@ from stockforecast.train.walk_forward import (
     _matrix,
     fit_module_on,
     jobs_for,
+    level_minimums,
     level_rows,
     minimum_reason,
     prepare_frame,
@@ -122,7 +123,7 @@ def train_final(
             last_grid_date=last,
             label_until=until,
         )
-        shortfall = minimum_reason(train, walk.min_train_dates, walk.min_train_rows)
+        shortfall = minimum_reason(train, *level_minimums(job.level, config))
         if job.module in config.module_groups:
             if shortfall is not None:
                 predictor.status, predictor.reason = STATUS_SKIPPED, shortfall

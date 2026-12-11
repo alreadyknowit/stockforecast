@@ -22,8 +22,13 @@ module_groups:
 
 # Walk-forward training of one predictor per module group (Prompt 12 on).
 # Prediction dates are every grid Friday (warmup and window). The first retrain
-# date is the first grid Friday whose training set meets both minimums; later
-# retrains follow every retrain_every_weeks grid weeks. A training set at
+# date is the first grid Friday whose training set meets the minimums of its
+# level; later retrains follow every retrain_every_weeks grid weeks.
+# Minimums: min_train_dates counts distinct label dates and applies to every
+# job. min_train_rows applies ONLY to pooled stock jobs (stock module groups,
+# baseline_ticker_mean, the stock baseline_zero jobs). Date-level jobs (the
+# regime group, baseline_market_mean, baseline_zero on y_spy) have one row per
+# grid date, so for them only min_train_dates applies. A training set at
 # retrain date R holds rows with label_status OK and
 # label_available_time <= grid_as_of(R), nothing else.
 walk_forward:
