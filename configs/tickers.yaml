@@ -174,21 +174,23 @@
   sector_etf: XLC
   aliases: ["Yelp"]
   # size: small
-- ticker: CARS
-  sector: Communication Services
-  sector_etf: XLC
-  aliases: ["Cars.com"]
-  # size: small
+# Removed 2026-12-12: listed after grid_start 2015-01-02 (universe check too_new).
+# - ticker: CARS
+#   sector: Communication Services
+#   sector_etf: XLC
+#   aliases: ["Cars.com"]
+#   # size: small
 - ticker: SHEN
   sector: Communication Services
   sector_etf: XLC
   aliases: ["Shenandoah Telecommunications"]
   # size: small
-- ticker: CABO
-  sector: Communication Services
-  sector_etf: XLC
-  aliases: ["Cable One"]
-  # size: small
+# Removed 2026-12-12: listed after grid_start 2015-01-02 (universe check too_new).
+# - ticker: CABO
+#   sector: Communication Services
+#   sector_etf: XLC
+#   aliases: ["Cable One"]
+#   # size: small
 - ticker: GOGO
   sector: Communication Services
   sector_etf: XLC
@@ -723,11 +725,12 @@
   sector_etf: XLE
   aliases: ["Comstock Resources"]
   # size: small
-- ticker: TALO
-  sector: Energy
-  sector_etf: XLE
-  aliases: ["Talos Energy"]
-  # size: small
+# Removed 2026-12-12: listed after grid_start 2015-01-02 (universe check too_new).
+# - ticker: TALO
+#   sector: Energy
+#   sector_etf: XLE
+#   aliases: ["Talos Energy"]
+#   # size: small
 - ticker: DNOW
   sector: Energy
   sector_etf: XLE

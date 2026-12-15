@@ -163,28 +163,54 @@ def module_features(feature_groups: dict[str, str], group: str) -> list[str]:
 class TrainingSet:
     cutoff: datetime
     rows: pd.DataFrame
+    # Set by summarized(): the counts of the dropped rows (rows is then empty).
+    summary: dict[str, Any] | None = field(default=None, repr=False)
 
     @property
     def n_rows(self) -> int:
+        if self.summary is not None:
+            return self.summary["n_rows"]
         return int(len(self.rows))
 
     @property
     def n_dates(self) -> int:
+        if self.summary is not None:
+            return self.summary["n_dates"]
         return int(self.rows["grid_date"].nunique())
 
     @property
     def label_until(self) -> pd.Timestamp | None:
+        if self.summary is not None:
+            return self.summary["label_until"]
         if self.rows.empty:
             return None
         return self.rows["label_available_time"].max()
 
     @property
     def first_date(self) -> date | None:
+        if self.summary is not None:
+            return self.summary["first_date"]
         return None if self.rows.empty else min(self.rows["grid_date"])
 
     @property
     def last_date(self) -> date | None:
+        if self.summary is not None:
+            return self.summary["last_date"]
         return None if self.rows.empty else max(self.rows["grid_date"])
+
+    def summarized(self) -> TrainingSet:
+        """The same counts without the row copy (keeps memory flat over many folds)."""
+        if self.summary is not None:
+            return self
+        summary = {
+            "n_rows": self.n_rows,
+            "n_dates": self.n_dates,
+            "label_until": self.label_until,
+            "first_date": self.first_date,
+            "last_date": self.last_date,
+        }
+        # .copy(): an iloc slice is a view that would keep the full row copy alive.
+        return TrainingSet(self.cutoff, self.rows.iloc[0:0].copy(), summary)
 
 
 def training_set(rows: pd.DataFrame, target: str, retrain_date: date) -> TrainingSet:
@@ -286,6 +312,19 @@ class Fold:
     tiers: dict[str, dict[str, object]] = field(default_factory=dict)
     model: Any = None
     predict: Callable[[pd.DataFrame], list[tuple[float | None, str | None]]] | None = None
+
+    @property
+    def used_text(self) -> str:
+        """Comma-joined used features, built once per fold (shared by its prediction rows)."""
+        if getattr(self, "_used_text", None) is None:
+            self._used_text = _join(self.used)
+        return self._used_text
+
+    @property
+    def excluded_text(self) -> str:
+        if getattr(self, "_excluded_text", None) is None:
+            self._excluded_text = _join(self.excluded)
+        return self._excluded_text
 
 
 def fit_module_fold(
@@ -456,19 +495,33 @@ def _record(
         "train_label_until": train.label_until,
         "n_train_rows": train.n_rows,
         "n_train_dates": train.n_dates,
-        "features_used": _join(fold.used) if fold is not None and is_model else None,
-        "features_excluded": _join(fold.excluded) if fold is not None and is_model else None,
+        "features_used": fold.used_text if fold is not None and is_model else None,
+        "features_excluded": fold.excluded_text if fold is not None and is_model else None,
         "status": status,
         "reason": reason,
         "dataset_build_id": build_id,
     }
 
 
+# Columns every job reads besides its target and features (records, training sets,
+# ticker baselines).
+JOB_COLUMNS = ("ticker", "grid_date", "as_of", "label_status", "label_available_time")
+
+
 def run_job(
-    job: ModuleJob, rows: pd.DataFrame, config: ModelConfig, build_id: str
+    job: ModuleJob,
+    rows: pd.DataFrame,
+    config: ModelConfig,
+    build_id: str,
+    keep_training_rows: bool = False,
 ) -> tuple[list[dict[str, Any]], list[Fold]]:
     walk = config.walk_forward
     min_dates, min_rows = level_minimums(job.level, config)
+    # Only the columns this job reads: every fold copies its training rows, and
+    # full-width copies (~200 columns) on long grids fragment memory until the OS
+    # kills the process.
+    needed = [*JOB_COLUMNS, job.target, *job.features]
+    rows = rows[[name for name in dict.fromkeys(needed) if name in rows.columns]]
     schedule = retrain_dates(rows, job.target, min_dates, min_rows, walk.retrain_every_weeks)
     folds: dict[date, Fold] = {}
     records: list[dict[str, Any]] = []
@@ -483,7 +536,12 @@ def run_job(
                 )
             continue
         if retrain not in folds:
-            folds[retrain] = fit_fold(job, rows, retrain, config)
+            fitted = fit_fold(job, rows, retrain, config)
+            # A fold's predict closure never reads its training rows; keep only their
+            # counts, or ~150 retrains x the full training copy exhaust memory.
+            if not keep_training_rows:
+                fitted.train = fitted.train.summarized()
+            folds[retrain] = fitted
         fold = folds[retrain]
         if fold.status != STATUS_OK or fold.predict is None:
             for row in targets.itertuples(index=False):
@@ -506,8 +564,13 @@ def run_walk_forward(
     config: ModelConfig,
     modules: list[str],
     build_id: str,
+    keep_training_rows: bool = False,
 ) -> WalkForwardResult:
-    """Train and predict every requested module / baseline over the whole grid."""
+    """Train and predict every requested module / baseline over the whole grid.
+
+    Folds keep only the counts of their training rows unless ``keep_training_rows``
+    (tests that inspect the rows); the full copies do not fit in memory on long grids.
+    """
     prepared = prepare_frame(frame)
     jobs = jobs_for(modules, config, feature_groups)
     by_level: dict[str, pd.DataFrame] = {}
@@ -516,7 +579,9 @@ def run_walk_forward(
     for job in jobs:
         if job.level not in by_level:
             by_level[job.level] = level_rows(prepared, job.level, config, feature_groups)
-        job_records, job_folds = run_job(job, by_level[job.level], config, build_id)
+        job_records, job_folds = run_job(
+            job, by_level[job.level], config, build_id, keep_training_rows
+        )
         records.extend(job_records)
         folds.extend(job_folds)
     predictions = pd.DataFrame.from_records(records, columns=PREDICTION_COLUMNS)

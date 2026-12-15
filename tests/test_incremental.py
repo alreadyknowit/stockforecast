@@ -199,3 +199,27 @@ def test_evaluation_phase_window_uses_the_last_window_weeks() -> None:
     assert phase == "window" and (everything["phase"] == "window").sum() == 6
     same, _, _ = evaluation_frame(frame, "window", 6)  # rolling: identical frame
     assert (same["phase"] == "window").sum() == 6
+
+
+def test_build_cross_section_matches_more_than_twenty_aware_cutoffs(tmp_path: Path) -> None:
+    # The incremental plan passes UTC-aware cutoffs; above 20 of them the stored
+    # (UTC-naive) as_of values were compared unnormalized and matched nothing.
+    from stockforecast.features.build import build_cross_section, xs_base_features
+    from stockforecast.features.service import FeatureService
+
+    days = [date(2025, 1, 3) + timedelta(weeks=i) for i in range(25)]
+    with Store(tmp_path) as store:
+        service = FeatureService(store)
+        feature = sorted(xs_base_features(service, {"technical"}))[0]
+        for ticker in ("AAA", "BBB"):
+            for day in days:
+                rows = _rows(day, COMPUTED)
+                rows[0]["feature"] = feature
+                store.replace_feature_values(ticker, grid_as_of(day), rows, HASH)
+        cutoffs = [grid_as_of(day).replace(tzinfo=timezone.utc) for day in days]
+        result = build_cross_section(
+            store, service, {"AAA": "Tech", "BBB": "Tech"}, {"technical"}, "run-xs",
+            write=False, as_ofs=cutoffs, config_hash=HASH,
+        )
+    assert result is not None
+    assert result.as_of_dates == 25 and result.tickers == 2

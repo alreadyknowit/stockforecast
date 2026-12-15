@@ -35,6 +35,14 @@ def _noop(label: str, rows: list[dict[str, Any]]) -> None:
     return None
 
 
+def _utc_naive(value: datetime) -> pd.Timestamp:
+    """A cutoff as the UTC-naive timestamp the store keeps in feature_values.as_of."""
+    stamp = pd.Timestamp(value)
+    if stamp.tzinfo is not None:
+        stamp = stamp.tz_convert("UTC").tz_localize(None)
+    return stamp
+
+
 def build_feature_values(
     store: Store,
     service: FeatureService,
@@ -171,7 +179,9 @@ def build_cross_section(
             )
         else:
             stored = store.read_feature_values()
-            wanted = {pd.Timestamp(item) for item in as_ofs}
+            # Stored as_of values are UTC-naive; the incremental plan passes UTC-aware
+            # cutoffs, so normalize them or nothing would match.
+            wanted = {_utc_naive(item) for item in as_ofs}
             stored = stored.loc[pd.to_datetime(stored["as_of"]).isin(wanted)]
     else:
         stored = store.read_feature_values(as_of=as_of)

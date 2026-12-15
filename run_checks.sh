@@ -26,11 +26,16 @@ run() {
   echo "Çalıştırma zamanı: $(date '+%Y-%m-%d %H:%M:%S')"
   echo "Python: $(python --version 2>&1)"
   echo
-
+  
   ruff check .
   pytest
-  python -m stockforecast report eval --model latest
-  python -m stockforecast models show latest
+  python -m stockforecast refresh --dry-run
+  python -m stockforecast refresh --predict AAPL,NVDA,XOM
+  python -m stockforecast refresh --skip-fetch --no-train
+  python -m stockforecast models list
+  python -m stockforecast models prune --keep 3
+  bash scripts/install_weekly_refresh.sh --dry-run
+  git log --oneline -3
 
   echo "=================================================="
   if [ ${#FAILED[@]} -eq 0 ]; then

@@ -86,14 +86,22 @@ def _fixture_frame(
     return pd.DataFrame(rows)
 
 
-def _run(frame: pd.DataFrame, modules: list[str], config: ModelConfig | None = None):
-    return run_walk_forward(frame, GROUPS, config or _config(), modules, "fixture-build")
+def _run(
+    frame: pd.DataFrame,
+    modules: list[str],
+    config: ModelConfig | None = None,
+    keep_training_rows: bool = False,
+):
+    return run_walk_forward(
+        frame, GROUPS, config or _config(), modules, "fixture-build", keep_training_rows
+    )
 
 
 def test_every_training_row_is_labeled_before_the_retrain_cutoff() -> None:
-    result = _run(_fixture_frame(), ["price", "regime"])
+    result = _run(_fixture_frame(), ["price", "regime"], keep_training_rows=True)
     assert result.folds
     for fold in result.folds:
+        assert not fold.train.rows.empty
         cutoff = pd.Timestamp(grid_as_of(fold.retrain_date))
         assert (fold.train.rows["label_available_time"] <= cutoff).all()
         assert (fold.train.rows["label_status"] == "OK").all()
@@ -263,3 +271,19 @@ def test_pooled_stock_jobs_still_need_min_train_rows() -> None:
     assert set(last["n_train_dates"]) == {30}
     assert set(last["n_train_rows"]) == {60}
     assert last["reason"].str.contains(r"60 rows \(min 100\)").all()
+
+
+def test_folds_keep_training_counts_but_not_the_rows() -> None:
+    frame = _fixture_frame()
+    light = _run(frame, ["price", "baseline_ticker_mean"])
+    full = _run(frame, ["price", "baseline_ticker_mean"], keep_training_rows=True)
+    pd.testing.assert_frame_equal(light.predictions, full.predictions)
+    assert len(light.folds) == len(full.folds)
+    for slim, fat in zip(light.folds, full.folds, strict=True):
+        assert slim.train.rows.empty and not fat.train.rows.empty
+        assert slim.train.n_rows == fat.train.n_rows > 0
+        assert slim.train.n_dates == fat.train.n_dates
+        assert slim.train.label_until == fat.train.label_until
+        assert (slim.train.first_date, slim.train.last_date) == (
+            fat.train.first_date, fat.train.last_date
+        )

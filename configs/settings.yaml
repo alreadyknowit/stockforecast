@@ -23,4 +23,4 @@ news_per_request_cap: 250
 # labeled week ever drops out. rolling: the last warmup_weeks + window_weeks
 # Fridays. Evaluation uses the last window_weeks weeks of the window by default.
 grid_mode: expanding
-grid_start: 2023-10-27
+grid_start: 2015-01-02

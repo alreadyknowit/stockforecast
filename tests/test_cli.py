@@ -38,9 +38,9 @@ def test_config_show_marks_set_secrets_without_printing_them(monkeypatch) -> Non
 def test_window_command() -> None:
     result = runner.invoke(app, ["window", "--today", "2026-12-06"])
     assert result.exit_code == 0
-    # configs/settings.yaml: grid_mode expanding from grid_start 2023-10-27.
+    # configs/settings.yaml: grid_mode expanding from grid_start 2015-01-02.
     assert "expanding" in result.stdout
-    assert "2023-10-27" in result.stdout
+    assert "2015-01-02" in result.stdout
     assert "2026-12-04" in result.stdout
     assert "2026-09-11" in result.stdout
 
