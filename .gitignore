@@ -16,3 +16,6 @@ dist/
 reports/
 predictions/
 logs/
+
+# macOS
+.DS_Store
